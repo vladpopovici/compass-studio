@@ -126,6 +126,13 @@ later because the client depends only on the contract (D2).
   /layers/{id}/polygons?ids=` returns polygons by id (`polygon-set` v1);
   capability `tiles.max_vertices`. Requests without it still get complete
   `polygon-tile` v1 payloads.
+  1.9.0 (2026-12-26, additive): overviews of read-only layers:
+  `Layer.overview` lists the levels and the smallest usable size limit,
+  `Store.overview` says `ready`, `building` or `off`; `GET
+  /layers/{id}/overview/{level}/{col}/{row}/{kind}`
+  (`overview-centres` v1, `overview-shapes` v1) and
+  `/overview/{level}/polygons?ids=`; capability `overview`. A client that
+  ignores them uses the tiles as before.
 
 ### D3. Image store access
 COMPASS images are Zarr v3 directory stores (`.zarr` folders), one array per
@@ -363,10 +370,97 @@ the owner in normal use. Details: `docs/spikes/S2.md` (milestone 3).
   area): longest pause of a zoom step 83 to 105 ms to -1.5, 32 to 34 ms
   to -2.5, 72 to 97 ms to -3.5; panning frame p95 23 to 25, 26 to 31 and
   38 to 41 ms there; whole slide complete in 10.9 to 11.5 s.
-  Known limit: pixels are drawn in id order, so where several share a
-  pixel the highest id shows. In that store ids follow the class: the
-  most frequent class (62 % of the nuclei) is on top in 3 % of the
-  occupied pixels at whole slide. Open item (section 8).
+  The times far out are superseded by the overviews below.
+- The most frequent group wins (2026-12-26, chosen by the owner). Where
+  several polygons drawn as pixels share a screen pixel, it shows the
+  group with the most of them there, among the groups shown; equal
+  counts go to the group that comes first in the layer. Before, the
+  highest id was on top: in a store whose ids follow the class, the most
+  frequent class (62 % of 2.65M nuclei) showed in 3 % of the occupied
+  pixels at whole slide. Now it shows in 62 %, against 60 % when every
+  pixel is counted exactly. Accepted: rare classes can disappear in
+  dense areas; hiding the frequent groups brings them out.
+  How: by drawing order, not by changing colours. Every pixel mark
+  carries the number of small polygons of its group in the surrounding
+  cell of 2 * 2^level level-0 px (a screen pixel at the coarsest zoom of
+  the level), and marks are drawn in ascending order of it. A hidden
+  group is simply not drawn, so the next most frequent shows, without a
+  rebuild (17 to 34 ms per toggle, one laptop), and the size slider needs
+  none either. The count is on a fixed grid while screen pixels move, so
+  it is not exact: on that slide 91 to 100 % of the occupied pixels show
+  a true most frequent group, worst at levels 6 and 7. Counting over
+  half the cell was worse at levels 4 and 5 (77 % at worst). Crossing from
+  level 5 to 6 changes the group shown at 13 to 14 % of places, a little
+  more than a zoom step of 0.1 within a level does (8 to 12 %). The same rule holds
+  for exact tiles and for overviews.
+  Hovering: marks are 5 px wide for picking and overlap, so the nearest
+  to the cursor is picked (by depth, in the picking pass only); 627 of
+  629 sampled coloured pixels named the group they show. The status bar
+  says about how many polygons of the group share the pixel.
+- Overviews (2026-12-26, chosen by the owner; stage 2 of the faster
+  annotations). A derived SQLite file per store holds, for levels 4 and
+  up, what zoomed-out views draw:
+  1. *Small polygons* (box area under 4 screen px^2 at the start of the
+     level) thinned to one per group and cell of half a screen pixel, the
+     one with the highest id, with the count above. Positions and ids are
+     those of real objects, so picking works through it. Cells of a whole
+     pixel at the coarsest zoom were the first plan and are rejected:
+     they left 42 to 55 % of the pixels of the exact view empty at the
+     start of a level; half-pixel cells keep at least 99 %.
+  2. *All others* as outlines simplified to half a pixel, with the box
+     area of the original, so the size slider works without a rebuild.
+     Holes under a pixel are left out of the fill but keep an outline,
+     one per half pixel, as narrow rectangles: their outline is wider
+     than they are, so without it specks of the exact view were missing.
+     (Triangulating them too made the build over ten times slower.)
+     A selected object always gets its exact outline.
+  3. *Exact counts* per group, which made the first listing slow.
+  Below a "Min. area" of 4 px^2, for editable layers, at levels 0 to 3,
+  and while there is no overview, the exact tiles are used.
+  The file is `<STORE>.overview-cache.sqlite` beside the store, or
+  `<ID>.overview-cache.sqlite` in `--sidecar-dir`; with `--read-only`, or
+  where the folder cannot be written, it goes to the user's cache folder
+  (`$XDG_CACHE_HOME`, default `~/.cache`, under `compass-studio`). The
+  store itself is never written. The file is keyed to the store's
+  identity and rebuilt when that changes, written under a temporary name
+  and renamed when complete, and can be deleted at any time. One process
+  of the lowest priority builds it in the background on first use; the
+  viewer polls while it is being built and switches by itself.
+  `--build-overviews` builds ahead, `--no-overview` turns it off.
+  Measured on the slide and laptop of stage 1 (below), headless
+  Chromium, 3 runs each (ranges); "stage 2" has everything on this page:
+
+  | | before stage 1 | stage 1 | stage 2 |
+  |---|---|---|---|
+  | whole slide until complete | 20 to 21 s | 10.9 to 11.2 s | 0.6 to 0.7 s |
+  | then to zoom -6 | 42 s | 6.0 to 6.4 s | 0.1 to 0.3 s |
+  | then to zoom -5 | over 60 s | 8.0 to 8.5 s | 0.4 to 0.5 s |
+  | longest pause, whole slide | 212 to 276 ms | 129 to 154 ms | 255 to 275 ms |
+  | longest pause, step to -5 | 282 to 359 ms | 320 to 440 ms | 85 to 87 ms |
+  | longest pause, step to -1.5 | 107 to 121 ms | 238 to 294 ms | 74 to 79 ms |
+  | panning at -1.5, frame p95 | 23 to 40 ms | 106 to 131 ms | 24 to 25 ms |
+  | panning at -2.5, frame p95 | 29 to 48 ms | 81 to 90 ms | 28 to 29 ms |
+  | opening at 1:1 until complete | 47 to 54 s | 5.9 to 6.0 s | 5.8 to 6.2 s |
+  | opening at -3.5 until complete | 148 to 164 s | 8.7 to 8.8 s | 8.2 to 8.6 s |
+
+  The single pause on opening the whole slide grew: the layer now arrives
+  at once instead of in pieces. Building the overview of that store
+  (1.08 GB) takes 11 to 13 s and gives a file of 187 MB; the process
+  peaks at 0.8 GB of private memory. While
+  it runs, panning is as smooth as without it (frame p95 60 to 70 ms
+  against 53 to 62 ms in the first pass, 24 to 25 against 26 ms after),
+  and image tile p95 is 162 to 231 ms against 156 to 210 ms.
+  Against the exact view at zooms -4 to -7: at least 99.5 % of the pixels
+  lit by nuclei are lit, 96.7 to 100 % of them in the same group, and
+  0.2 to 1.7 % of all pixels differ clearly where regions are drawn,
+  outlines shifted by about a pixel.
+  A folder of 16 stores on one slide, five of them over 1 GB, all layers
+  shown: the first open lists the layers in 1.7 s and has all overviews
+  after 131 s (26 to 32 s each where a region has 83,000 holes), with up
+  to 2.0 GB of private memory in the server's processes; the second open
+  is complete in 3.2 s with 0.4 GB, and pans at 28 frames per second with
+  3.3M pixel marks loaded (one run each).
+  Not covered: POINT layers (section 8).
 - Polygon buffers per tile (2026-12-26): every tile keeps buffers of its
   own for the polygons inside it; polygons crossing a tile border and
   those of light tiles share one deduplicated set; at most two sets are
@@ -714,13 +808,19 @@ baseline (D5).
   self-signed certificates or a locally installed CA.
 - Zoomed-out level of detail (D6): polygons switch to centroids by
   on-screen size (2026-11-16), drawn as single pixels since 2026-12-26. A
-  whole-slide view still loads every centre: 2.65M nuclei, 48 MB, 3.5 to
-  4.6 s with two requests at a time; the 110 large outlines there take
-  another 5.9 s the first time. A precomputed coarse overview is stage 2.
+  whole-slide view loaded every centre: 2.65M nuclei, 48 MB, 3.5 to
+  4.6 s with two requests at a time, and 110 large outlines for another
+  5.9 s the first time. Done 2026-12-26 with overviews (D6), except for
+  editable layers, which still load everything.
+- Overviews leave POINT layers alone: they are loaded whole, once. A
+  layer of many millions of points would gain from the same thinning.
+- Which group shows is decided per tile block (D6): along tile borders,
+  a row of screen pixels can show the group of the block drawn last.
 - Layer object counts (`Layer.counts`) are computed with a full join on
   first use: 3.3 s for the 6M-object synthetic store (4.6 s for the first
   layer listing in milestone 5, which delays the first open of a slide).
-  Cache them in the sidecar or compute them in the background. The first
+  Read from the overview when there is one (D6); still computed on first
+  use for editable layers and without an overview. The first
   5M-point buffer takes 5.7 s; a disk cache would remove it.
 - Polygons (milestone 6): a zoomed-out centroid tile holding a whole large
   layer takes 3.8 s (1M cells); a cached or precomputed coarse level, or
@@ -728,8 +828,5 @@ baseline (D5).
   visible set on each change (frame p99 49 ms at level 3 in a dense area);
   incremental buffers would smooth it if real stores show it. They did;
   done 2026-12-26 with buffers per tile (D6).
-- Far out, the class shown where many polygons share a pixel follows the
-  object ids, not the frequencies (D6). Options: draw the most frequent
-  group of each pixel, or an order set per layer.
 - On Ctrl+C the server finishes the requests it is working on (4 to 5 s with
   a slow whole-slide request, 0.3 s when idle).

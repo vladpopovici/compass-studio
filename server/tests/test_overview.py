@@ -133,12 +133,18 @@ def test_shapes_and_centres_split_the_layer(built, store_path, level):
     for i, r in seen.items():
         xy = np.array(r["coords"]).reshape(-1, 2)
         rings = np.split(xy, r["holes"])
-        g, e = shapely.Polygon(rings[0], rings[1:]), exact[i]
+        e, used = exact[i], np.zeros(len(xy), bool)
+        used[r["triangles"]] = True
+        filled = [h for h, u in zip(rings[1:], np.split(used, r["holes"])[1:]) if u.any()]
+        g = shapely.Polygon(rings[0], filled)
         assert abs(r["area"] / np.prod(np.subtract(e.bounds[2:], e.bounds[:2])) - 1) < 1e-3
         assert shapely.hausdorff_distance(shapely.LinearRing(rings[0]), e.exterior) <= 1.5 * px
-        assert len(rings) - 1 <= len(e.interiors) and all(shapely.Polygon(h).area > 0.9 * px * px for h in rings[1:])
-        lost = sum(shapely.Polygon(h).area > 4 * px * px for h in e.interiors) - (len(rings) - 1)
-        assert lost <= 0
+        assert len(rings) - 1 <= len(e.interiors) and all(shapely.Polygon(h).area > 0.9 * px * px for h in filled)
+        assert sum(shapely.Polygon(h).area > 4 * px * px for h in e.interiors) <= len(filled)
+        # every hole has an outline within a pixel or so, also those too small to leave unfilled
+        if len(xy) > 4:
+            drawn = shapely.MultiLineString([np.vstack([h, h[:1]]) for h in rings[1:]])
+            assert all(shapely.distance(h, drawn) <= 1.5 * px for h in e.interiors)
         tri = xy[np.array(r["triangles"])].reshape(-1, 3, 2)
         d1, d2 = tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]
         area = np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]).sum() / 2

@@ -214,8 +214,9 @@ def _ring_areas(xy: np.ndarray, starts: np.ndarray) -> np.ndarray:
 
 
 def simplify(b: PolygonBatch, px: float) -> tuple[PolygonBatch, tuple[np.ndarray, np.ndarray]]:
-    """Rings simplified for a screen pixel of ``px`` level-0 px, holes under a pixel
-    dropped; with triangles. An exterior that collapses becomes its bounding box."""
+    """Rings simplified for a screen pixel of ``px`` level-0 px; with triangles.
+    An exterior that collapses becomes its bounding box. Holes under a pixel are left
+    out of the triangles only (`_small_holes`)."""
     n = len(b)
     hs = b.hole_starts or [np.zeros(0, np.uint32)] * n
     first = np.concatenate([[0], np.cumsum([1 + len(h) for h in hs])]).astype(np.int64)  # ring of each exterior
@@ -242,6 +243,8 @@ def simplify(b: PolygonBatch, px: float) -> tuple[PolygonBatch, tuple[np.ndarray
     rs = np.concatenate([[0], np.cumsum(np.bincount(of, minlength=len(size)))]).astype(np.int64)
     area = _ring_areas(xy, rs)
     keep = exterior | (~flat & (area >= px * px) & ~np.isin(owner, owner[gone]))
+    small = np.flatnonzero(~keep & ~np.isin(owner, owner[gone]))
+    small = _small_holes(lines[small], thin[small], owner[small], px)
     xy = xy[keep[of]]
     count = np.diff(rs)[keep]
     owner, area, exterior = owner[keep], area[keep], exterior[keep]
@@ -258,24 +261,63 @@ def simplify(b: PolygonBatch, px: float) -> tuple[PolygonBatch, tuple[np.ndarray
     got = np.bincount(np.repeat(np.arange(n), np.diff(off) // 3), np.abs(d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]) / 2, n)
     bad = np.flatnonzero(np.abs(got - want) > np.maximum(0.02 * np.abs(want), px * px))
     if not len(bad):
-        return out, (idx, off)
+        return _add_holes(out, small), (idx, off)
     fixed = {}
     for i in bad:
-        s, e = b.starts[i], b.starts[i + 1]
-        rings = np.split(b.xy[s:e], hs[i].astype(np.int64))
+        # without the holes under a pixel first: this is slow with tens of thousands of them
+        own = np.arange(first[i], first[i + 1])[keep[first[i]:first[i + 1]]]
+        rings = [b.xy[starts[r]:starts[r + 1]] for r in own]
         g = shapely.simplify(shapely.Polygon(rings[0], [r for r in rings[1:] if len(r) > 2]), TOLERANCE * px)
         if g.geom_type == "Polygon" and not g.is_empty:
             big = [h for h in g.interiors if shapely.Polygon(h).area >= px * px]
             fixed[i] = decode_polygons([(0, 0, shapely.Polygon(g.exterior, big).wkb)])
         else:
-            fixed[i] = PolygonBatch(b.object_ids[i:i + 1], b.group_ids[i:i + 1], b.xy[s:e], np.array([0, e - s]), [hs[i]])
+            at = np.cumsum([0] + [len(r) for r in rings])
+            fixed[i] = PolygonBatch(b.object_ids[i:i + 1], b.group_ids[i:i + 1], np.concatenate(rings), at[[0, -1]], [at[1:-1].astype(np.uint32)])
     parts = [fixed[i] if i in fixed else PolygonBatch(out.object_ids[i:i + 1], out.group_ids[i:i + 1],
                                                       out.xy[poly[i]:poly[i + 1]], np.array([0, poly[i + 1] - poly[i]]), [holes[i]])
              for i in range(n)]
     out = PolygonBatch(b.object_ids, b.group_ids, np.concatenate([p.xy for p in parts]),
                        np.concatenate([[0], np.cumsum([len(p.xy) for p in parts])]).astype(np.int64),
                        [(p.hole_starts or [np.zeros(0, np.uint32)])[0] for p in parts])
-    return out, triangulate(out.xy, out.starts, out.hole_starts)
+    return _add_holes(out, small), triangulate(out.xy, out.starts, out.hole_starts)
+
+
+def _small_holes(lines: np.ndarray, thin: np.ndarray, owner: np.ndarray, px: float) -> dict[int, list[np.ndarray]]:
+    """Rings for holes under a pixel, by polygon. The outline drawn around them is wider than
+    they are, so they show; the fill below it does not. One per half pixel is enough."""
+    out: dict[int, list[np.ndarray]] = {}
+    if not len(lines):
+        return out
+    x0, y0, x1, y1 = shapely.bounds(lines).T
+    cell = np.floor(np.stack([(x0 + x1) / px, (y0 + y1) / px], 1)).astype(np.int64)
+    dot = np.maximum(x1 - x0, y1 - y0) < px
+    cell[~dot] = np.stack([-1 - np.flatnonzero(~dot)] * 2, 1)  # longer ones all stay
+    _, first = np.unique(np.column_stack([owner, cell]), axis=0, return_index=True)
+    first = np.sort(first)
+    # the narrowest rectangle around it: a slit drawn there and back would get long pointed corners
+    for i, rect in zip(first.tolist(), shapely.oriented_envelope(lines[first])):
+        c = shapely.get_coordinates(rect)[:-1]
+        if len(c) != 4 or min(np.hypot(*(c[1] - c[0])), np.hypot(*(c[2] - c[1]))) > px:
+            c = shapely.get_coordinates(thin[i])[:-1]  # bent
+        if len(c) < 3:
+            c = np.array([[x0[i], y0[i]], [x1[i], y0[i]], [x1[i], y1[i]], [x0[i], y1[i]]])
+        out.setdefault(int(owner[i]), []).append(c)
+    return out
+
+
+def _add_holes(b: PolygonBatch, more: dict[int, list[np.ndarray]]) -> PolygonBatch:
+    """Rings after the others of their polygon, so triangle indices stay valid."""
+    if not more:
+        return b
+    xy, holes, size = [], [], np.diff(b.starts).astype(np.int64)
+    for i in range(len(b)):
+        rings = more.get(i, [])
+        at = size[i] + np.cumsum([0] + [len(r) for r in rings])
+        holes.append(np.concatenate([b.hole_starts[i] if b.hole_starts else [], at[:-1]]).astype(np.uint32))
+        xy += [b.xy[b.starts[i]:b.starts[i + 1]], *rings]
+        size[i] = at[-1]
+    return PolygonBatch(b.object_ids, b.group_ids, np.concatenate(xy), np.concatenate([[0], np.cumsum(size)]).astype(np.int64), holes)
 
 
 def shapes_schema(metadata: dict[bytes, bytes] | None = None) -> pa.Schema:

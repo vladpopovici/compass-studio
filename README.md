@@ -9,7 +9,8 @@ deck.gl and talks only to that server, over a documented HTTP contract.
   multichannel (uint8 or uint16, per-channel colour and contrast).
 - Label maps over the slide, with per-class colours and toggles.
 - Point, polygon and polyline annotations: layers and groups, picking,
-  attributes, level of detail for millions of objects.
+  attributes, level of detail for millions of objects; zoomed-out views
+  come from a small overview file, made in the background on first use.
 - Editing: draw and reshape objects, change groups and attributes, undo and
   redo. Edits go to a sidecar database; the COMPASS store is never written.
 

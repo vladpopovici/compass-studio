@@ -93,6 +93,8 @@ below); the COMPASS files are never written.
 | `--annotations ID=PATH` | a COMPASS annotation store (`.ann.sqlite`). Repeatable. |
 | `--annotations-of ID=IMAGE` | the image an annotation store belongs to, when automatic pairing does not apply (section 6). |
 | `--sidecar-dir DIR` | where edit databases (`<ID>.curation.sqlite`) go; default next to each store. |
+| `--no-overview` | do not build or use overviews (section 6, "Overviews"). |
+| `--build-overviews` | build the missing overviews of the given stores now, and exit. |
 | `--read-only` | no edit databases: annotations cannot be edited. |
 | `--synthetic ID=WxH` | a generated test image, e.g. `--synthetic big=200000x200000`. |
 | `--synthetic-labels ID=IMAGE` | a generated test label map the size of `IMAGE`. |
@@ -286,7 +288,7 @@ An annotation store (`.ann.sqlite`, written by COMPASS tools) holds layers;
 each layer holds objects (points, polygons, lines) sorted into groups
 (classes). Coordinates are level-0 pixels of the slide. This version draws
 **points, polygons and polylines**; other types (point sets, circles) are
-listed but not drawn yet. The server never writes a store; unless `--read-only` is given it creates
+listed but not drawn yet. The server never writes a store; it keeps a derived overview file beside it (section 6, "Overviews") and, unless `--read-only` is given, creates
 an edit database `<ID>.curation.sqlite` next to it (or in `--sidecar-dir`),
 which holds editable layers (section 7).
 
@@ -358,19 +360,44 @@ contours a little longer. So tissue regions stay contours at fit, while
 cells become pixels as you zoom out: with 16 px² on a 0.47 µm/px slide, a
 cell 6 µm across is a contour down to about 30 % zoom. The switch follows
 the zoom continuously, with nothing fetched or rebuilt for it, and moving
-the slider applies at once from level 3 inward; zoomed out further it
-refetches the tiles in view.
+the slider applies at once (zoomed out beyond level 3 without an overview,
+it refetches the tiles in view).
 
 A pixel is easy to hit: anywhere within about 2 pixels of it counts.
 Hovering enlarges it, and a selected one gets a ring and its true outline.
-Where many polygons share a pixel, the one with the highest id is on top,
-so far out in dense tissue the colours show which group is on top, not
-which is most frequent. Hide groups to see the others.
+Where many polygons share a pixel, it shows the most frequent group among
+those shown (the first in the list when equal), so far out the colours show
+which class dominates. **Rare classes can disappear in dense areas**: hide
+the frequent groups to see them. The status bar names the object under the
+cursor and says about how many of its group share the pixel. Neighbouring
+pixels are judged on a fixed grid, so a few in a hundred (up to about one in
+ten at the lowest zooms) show the second most frequent class.
 
 Polygons are fetched by area as you pan and zoom, so a layer of a million
-cells opens at once; the first fully zoomed-out view of a large slide can
-take several seconds (2.7 million nuclei and large tissue regions: about
-11 s). The image stays responsive meanwhile.
+cells opens at once.
+
+**Overviews.** Zoomed-out views of large layers come from an overview: a
+small extra file per annotation store, made the first time the store is
+opened. Making it takes about 12 s and
+about 190 MB of disk per 2.7 million nuclei, and 0.8 GB of memory meanwhile;
+stores with very intricate regions take up to about 30 s.
+You can work while it is made: the viewer shows the exact polygons, more slowly
+(a whole slide with 2.7 million nuclei: about 11 s), and switches to the
+overview by itself. With it that view takes under a second.
+
+- The file is `<STORE>.overview-cache.sqlite`, next to the store or in
+  `--sidecar-dir`. With `--read-only`, or when the folder cannot be
+  written, it goes to `~/.cache/compass-studio/overview/` instead. The store is
+  never changed.
+- It holds copies of ids, positions and simplified outlines of the
+  annotations: treat it as you treat the store. You can delete it at any
+  time; it is made again when needed, and when the store changes.
+- `compass-studio … --build-overviews` makes them ahead of time;
+  `--no-overview` does without.
+- Zoomed out, outlines are simplified to half a screen pixel; a selected
+  polygon shows its exact outline. Numbers in the panels are exact.
+- Editable layers, point layers, and layers with "Min. area" below 4 px²
+  do not use it.
 
 Point and polyline layers load when a slide opens (all at once, a spinner
 shows while loading). The first load of a large layer after a server start

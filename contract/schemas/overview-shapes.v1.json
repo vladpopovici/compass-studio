@@ -6,7 +6,7 @@
     {"name": "object_id", "type": "int64", "description": "Object id, 0 <= id < 2^53."},
     {"name": "group", "type": "uint16", "description": "Group index within the layer."},
     {"name": "coords", "type": "list<float32>", "description": "x, y interleaved, level-0 px; exterior ring then holes; rings not closed (no repeated first vertex)."},
-    {"name": "holes", "type": "list<uint32>", "description": "Vertex index (within this polygon) where each hole ring starts; empty without holes."},
+    {"name": "holes", "type": "list<uint32>", "description": "Vertex index (within this polygon) where each hole ring starts; empty without holes. Holes under a pixel come last and are for the outline only: the triangles do not leave them out."},
     {"name": "triangles", "type": "list<uint32>", "description": "Earcut triangle indices into this polygon's vertices, 3 per triangle."},
     {"name": "area", "type": "float32", "description": "Area of the exact polygon's bounding box, level-0 px^2."}
   ],
