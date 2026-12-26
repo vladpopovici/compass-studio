@@ -149,6 +149,9 @@ class AnnotationStore:
     # ------------------------------------------------------------------
     # Queries
     # ------------------------------------------------------------------
+    # The box queries use CROSS JOIN, which in SQLite fixes the join order:
+    # R-tree first. COMPASS stores carry no ANALYZE statistics, and without
+    # them the planner walked every polygon of the store for each tile.
 
     @staticmethod
     def _area_filter(min_area: float | None, max_area: float | None) -> tuple[str, tuple]:
@@ -168,8 +171,8 @@ class AnnotationStore:
         cond, extra = self._area_filter(min_area, None)
         sql = (f"SELECT o.object_id, MIN(og.group_id), o.wkb "
                f"FROM objects_rtree r "
-               f"JOIN objects o ON o.object_id = r.object_id "
-               f"JOIN object_groups og ON og.object_id = o.object_id "
+               f"CROSS JOIN objects o ON o.object_id = r.object_id "
+               f"CROSS JOIN object_groups og ON og.object_id = o.object_id "
                f"WHERE r.max_x >= ? AND r.min_x <= ? AND r.max_y >= ? AND r.min_y <= ? {cond}"
                f"AND o.type_code = ? AND og.group_id IN ({self._layer_groups(layer_id)}) "
                f"GROUP BY o.object_id")
@@ -186,8 +189,8 @@ class AnnotationStore:
         x0, y0, x1, y1 = bbox
         cond, extra = self._area_filter(None, max_area)
         sql = (f"SELECT o.object_id, MIN(og.group_id), (r.min_x + r.max_x) / 2, (r.min_y + r.max_y) / 2 "
-               f"FROM objects_rtree r JOIN objects o ON o.object_id = r.object_id "
-               f"JOIN object_groups og ON og.object_id = o.object_id "
+               f"FROM objects_rtree r CROSS JOIN objects o ON o.object_id = r.object_id "
+               f"CROSS JOIN object_groups og ON og.object_id = o.object_id "
                f"WHERE r.max_x >= ? AND r.min_x <= ? AND r.max_y >= ? AND r.min_y <= ? {cond}"
                f"AND o.type_code = ? AND og.group_id IN ({self._layer_groups(layer_id)}) "
                f"GROUP BY o.object_id")

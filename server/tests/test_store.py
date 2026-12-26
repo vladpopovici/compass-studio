@@ -107,3 +107,79 @@ def test_features_objects_centroids(store):
     a = store.centroids(2, (0, 0, 10_000, 10_000))[0]
     b = store.centroids(2, (10_000, 0, 20_000, 10_000))[0]
     assert not set(a.tolist()) & set(b.tolist()) and len(a) + len(b) == 3000
+
+
+def _reference(store, layer, bbox, columns, cond, extra):
+    """The box query without a fixed join order, from the plain bbox columns' R-tree."""
+    x0, y0, x1, y1 = bbox
+    gids = ",".join(str(g.id) for g in store.groups[layer])
+    return store._conn.execute(
+        f"SELECT o.object_id, MIN(og.group_id), {columns} FROM objects_rtree r "
+        f"JOIN objects o ON o.object_id = r.object_id JOIN object_groups og ON og.object_id = o.object_id "
+        f"WHERE r.max_x >= ? AND r.min_x <= ? AND r.max_y >= ? AND r.min_y <= ? {cond} "
+        f"AND o.type_code = ? AND og.group_id IN ({gids}) GROUP BY o.object_id",
+        (x0, x1, y0, y1, *extra, TYPE_CODE["POLYGON"])).fetchall()
+
+
+@pytest.fixture(scope="module")
+def grouped(tmp_path_factory):
+    """A store without ANALYZE statistics, with some cells in several groups."""
+    d = tmp_path_factory.mktemp("g")
+    generate(d, "t", Params(width=20_000, height=10_000, points=500, cells=3000, regions=4,
+                            region_vertices=(100, 200), region_radius_px=(300.0, 900.0)),
+             arrow=False, log=lambda m: None)
+    c = sqlite3.connect(d / "t.ann.sqlite")
+    gids = [g for (g,) in c.execute("SELECT group_id FROM groups WHERE layer_id = 2 ORDER BY group_id")]
+    cells = [o for (o,) in c.execute("SELECT object_id FROM object_groups WHERE group_id >= ? AND group_id <= ? "
+                                     "ORDER BY object_id", (gids[0], gids[-1]))]
+    c.executemany("INSERT OR IGNORE INTO object_groups VALUES (?, ?)",
+                  [(o, g) for o in cells[::7] for g in (gids[0], gids[-1])])
+    c.commit()
+    # the generator runs ANALYZE; COMPASS does not
+    for (n,) in c.execute("SELECT name FROM sqlite_master WHERE name LIKE 'sqlite_stat%'").fetchall():
+        c.execute(f"DROP TABLE {n}")
+    c.commit()
+    assert c.execute("SELECT count(*) FROM (SELECT 1 FROM object_groups GROUP BY object_id "
+                     "HAVING count(*) > 1)").fetchone()[0] > 100
+    assert not c.execute("SELECT 1 FROM sqlite_master WHERE name LIKE 'sqlite_stat%'").fetchall()
+    c.close()
+    s = AnnotationStore(d / "t.ann.sqlite")
+    yield s
+    s.close()
+
+
+@pytest.mark.parametrize("bbox", [(5000.0, 2000.0, 9000.0, 6000.0), (0.0, 0.0, 20_000.0, 10_000.0),
+                                  (30_000.0, 0.0, 31_000.0, 1000.0)])
+def test_box_queries_match_reference(grouped, bbox):
+    area = "AND (r.max_x - r.min_x) * (r.max_y - r.min_y)"
+    for layer in (2, 3):
+        for cut in (None, 300.0, 1e5):
+            cond, extra = ("", ()) if cut is None else (f"{area} >= ?", (cut,))
+            assert grouped.query_rows(layer, bbox, min_area=cut) == \
+                _reference(grouped, layer, bbox, "o.wkb", cond, extra)
+            cond = cond.replace(">=", "<")
+            want = [r for r in _reference(grouped, layer, bbox, "(r.min_x + r.max_x) / 2, (r.min_y + r.max_y) / 2",
+                                          cond, extra)
+                    if bbox[0] <= r[2] < bbox[2] and bbox[1] <= r[3] < bbox[3]]
+            ids, gids, xy = grouped.centroids(layer, bbox, max_area=cut)
+            assert list(zip(ids.tolist(), gids.tolist(), *xy.T.tolist())) == want
+
+
+def test_box_queries_read_the_rtree_first(grouped):
+    """Without ANALYZE statistics the planner used to walk every polygon and probe the R-tree by id."""
+    seen = []
+    c = grouped._conn
+    c.set_trace_callback(seen.append)
+    try:
+        grouped.query_rows(2, (0, 0, 500, 500))
+        grouped.query_rows(2, (0, 0, 500, 500), min_area=10.0)
+        grouped.centroids(2, (0, 0, 500, 500))
+        grouped.centroids(2, (0, 0, 500, 500), max_area=10.0)
+    finally:
+        c.set_trace_callback(None)
+    sqls = [s for s in seen if "FROM objects_rtree r" in s]
+    assert len(sqls) == 4
+    for sql in sqls:
+        loops = [r[3] for r in c.execute("EXPLAIN QUERY PLAN " + sql) if r[3].startswith(("SCAN", "SEARCH"))]
+        # index 2 is the R-tree's box search (1 is a lookup by id)
+        assert loops[0].startswith("SCAN r VIRTUAL TABLE INDEX 2:"), loops
