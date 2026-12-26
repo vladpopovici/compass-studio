@@ -2,7 +2,7 @@
 
 The HTTP contract between the CompassStudio server and client (decision D2).
 **Frozen 2026-11-13** after spikes S1 to S6.
-Current: 1.8.0. 1.1.0 added image name, objective power and version, and
+Current: 1.9.0. 1.1.0 added image name, objective power and version, and
 cacheable image tiles (`v`, `ETag`, 304); 1.2.0 added label maps (images
 with `role: labels`, raw `bin` tiles, class tables); 1.3.0 added
 `Store.aligned_to`, the image a store annotates; 1.4.0 added whole-layer
@@ -12,12 +12,15 @@ length; 1.6.0 added save points of editable layers (`save`, `discard`,
 `Layer.unsaved`); 1.7.0 added multichannel images (`Image.display`,
 per-channel raw tiles, histograms, channel display defaults); 1.8.0 lets a
 client fetch polygons with many vertices once instead of in every tile
-(`max_vertices`, `GET /layers/{id}/polygons`).
+(`max_vertices`, `GET /layers/{id}/polygons`); 1.9.0 added overviews of
+read-only layers for zoomed-out views (`Layer.overview`, `GET
+/layers/{id}/overview/...`).
 
 - `openapi.yaml`: the JSON API, OpenAPI 3.1, served under `/api/v1`.
 - `schemas/`: binary payloads (Arrow IPC), versioned separately:
   `point-layer` v1, `polygon-tile` v1 and v2, `polygon-set` v1,
-  `centroid-tile` v1, `line-layer` v1.
+  `centroid-tile` v1, `line-layer` v1, `overview-centres` v1,
+  `overview-shapes` v1.
 - `conformance/`: tests that check a server against both.
 
 ## Stability
@@ -52,6 +55,10 @@ Binary schemas never change once released; a change is a new version (see
   Since 1.8.0 `max_vertices` leaves larger polygons out of a tile and lists
   their ids (`polygon-tile` v2); `GET /layers/{id}/polygons?ids=` returns
   them, so one that meets many tiles is sent once.
+- Overviews (since 1.9.0) are an optional shortcut for zoomed-out views of
+  read-only layers: thinned centres and simplified outlines, built by the
+  server in the background. Clients use them while `Layer.overview` lists
+  the level, and the tiles, which stay exact, otherwise and on 410.
 - Edits: batched operations against `base_revision` (409 on a stale base,
   422 on invalid operations or geometry); undo by committing a logged
   `inverse`. Revision changes, including those made by another process, are

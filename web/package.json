@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test --experimental-strip-types \"test/*.test.ts\"",
     "build": "pnpm gen:api && tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "gen:api": "pnpm --filter gen-api run gen"

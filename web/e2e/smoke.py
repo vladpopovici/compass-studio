@@ -214,6 +214,39 @@ LONE_PIXEL = """((L) => { const s = window.__cs.ann.sources.current.get(L).polyg
   return null; })"""
 
 
+async def check_overview(ff, check, layer):
+    """Zoomed out, the overview takes over by itself once it is built, and moving the size limit needs no refetch."""
+    src = f"window.__cs.ann.sources.current.get('{layer}').polygons"
+    if not await ff.eval("window.__cs.ann.stores.some(s => s.overview === 'building' || s.overview === 'ready')"):
+        print("SKIP overview (turned off)")
+        return
+    check(await ff.wait_for(f"!!{src}.overview", 60), "the overview is built in the background and taken up")
+    v0 = json.loads(await ff.eval("JSON.stringify(window.__cs.viewer.view())"))
+    await ff.eval(WATCH_FETCH)
+    await zoom_to(ff, layer, -5.5)
+    seen = json.loads(await ff.eval(f"JSON.stringify({src}.needed.map(k => k.split('/')[0]))"))
+    st = json.loads(await ff.eval(poly_stats(layer)))
+    n = await ff.eval(f"new Set({src}.pixels.flatMap(b => [...b.objectIds])).size")
+    check(set(seen) == {"overview"} and st["polygons"] == n > 0, f"zoomed out, tiles come from the overview, each object once: {st}")
+    # what is on top: at every place, no group shown has a higher count than the last one drawn
+    ok = await ff.eval(f"""(() => {{ for (const b of {src}.pixels) for (let i = 1; i < b.count; i++)
+      if (b.counts[i] < b.counts[i - 1] || (b.counts[i] === b.counts[i - 1] && b.groups[i] > b.groups[i - 1])) return false; return true; }})()""")
+    check(ok, "pixels are drawn in the order of their group's count")
+    slider = f"{POLYS}.querySelector('[aria-label=\"Contours from (px²)\"]')"
+    await ff.eval(f"performance.clearResourceTimings(), {SET_RANGE}({slider}, 400)")
+    await asyncio.sleep(0.8)
+    away = await ff.eval("performance.getEntriesByType('resource').filter(r => /\\/layers\\//.test(r.name)).length")
+    check(away == 0, f"moving the minimum area fetches nothing when zoomed out ({away} requests)")
+    await ff.eval(f"{SET_RANGE}({slider}, 2)")  # below what the overview holds: exact tiles
+    await asyncio.sleep(0.5)
+    await polygons_loaded(ff, layer)
+    seen = json.loads(await ff.eval(f"JSON.stringify({src}.needed.map(k => k.split('/')[0]))"))
+    check(set(seen) == {"tiles"}, "a minimum area under 4 px² uses the exact tiles")
+    await ff.eval(f"{SET_RANGE}({slider}, 16)")
+    await ff.eval(f"window.__cs.viewer.setViewState({{target: [{v0['x']}, {v0['y']}, 0], zoom: {v0['zoom']}}}), 1")
+    await polygons_loaded(ff, layer)
+
+
 async def check_size_rule(ff, check, layer):
     """Every polygon is a shape or a pixel by its size at the current zoom, with no refetch or rebuild."""
     src = f"window.__cs.ann.sources.current.get('{layer}').polygons"
@@ -340,6 +373,7 @@ async def check_polygons(ff, check, shots):
     st = json.loads(await ff.eval(poly_stats(layer)))
     check(st["shapes"] > 0, f"polygons drawn as shapes zoomed in: {st}")
     await check_size_rule(ff, check, layer)
+    await check_overview(ff, check, layer)
     await check_polygon_requests(ff, check, layer)
     # the area slider moves polygons between shapes and pixels, without a refetch here
     z0 = await ff.eval("window.__cs.viewer.view().zoom")

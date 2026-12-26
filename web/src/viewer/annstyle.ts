@@ -117,6 +117,10 @@ export interface ObjectPick {
   y: number;
   /** outline of a polygon (rings, closed) or polyline (open), for the selection overlay */
   shape?: { paths: Float32Array[]; closed: boolean };
+  /** the outline is simplified: the exact one is fetched when the object is selected */
+  approx?: boolean;
+  /** a polygon drawn as a pixel: about how many of its group share the pixel */
+  among?: number;
 }
 
 export interface DrawContext {

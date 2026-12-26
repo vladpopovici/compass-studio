@@ -78,11 +78,24 @@ const VERTEX_END = `
     float n = max(1.0, floor(ratio * (wide ? ${PICK_PX}.0 : 1.0) + 0.5));
     vec2 at = floor((gl_Position.xy / gl_Position.w * 0.5 + 0.5) * project.viewportSize) - floor(n * 0.5);
     at += (positions.xy * 0.5 + 0.5) * n;
+    pixel_offset = positions.xy * n * 0.5;
     gl_Position.xy = (at / project.viewportSize * 2.0 - 1.0) * gl_Position.w;
   }
+  project_ratio = project.devicePixelRatio;
+  layer_index = scatterplot.lineWidthScale;
   unitPosition = vec2(0.0);
   innerUnitRadius = 1.0;
   outerRadiusPixels = 1.0;
+`;
+
+/** Marks are wider for picking and overlap: the one nearest to the cursor wins (and among equals the
+ * one drawn last, as on screen). Only these layers use the
+ * depth buffer (see points.ts): layers are flat, and drawn in order. Layers keep that order here
+ * too, 100 steps apart. */
+const FRAGMENT_START = `
+  gl_FragDepth = gl_FragCoord.z;
+  if (bool(picking.isActive))
+    gl_FragDepth = 0.9 + (20.0 * max(abs(pixel_offset.x), abs(pixel_offset.y)) / project_ratio - 100.0 * layer_index) / 65535.0;
 `;
 
 /** One crisp pixel per polygon that is not a shape at the current zoom. The
@@ -92,10 +105,12 @@ export class PixelLayer extends ScatterplotLayer<unknown, { minShapeArea: number
 
   getShaders() {
     const s = super.getShaders();
-    return { ...s, inject: { ...s.inject, "vs:#main-end": VERTEX_END + (s.inject?.["vs:#main-end"] ?? "") } };
+    return { ...s, inject: { ...s.inject, "vs:#decl": "out vec2 pixel_offset;\nflat out float project_ratio;\nflat out float layer_index;\n",
+      "fs:#decl": "in vec2 pixel_offset;\nflat in float project_ratio;\nflat in float layer_index;\n", "fs:#main-start": FRAGMENT_START,
+      "vs:#main-end": VERTEX_END + (s.inject?.["vs:#main-end"] ?? "") } };
   }
 
-  draw() {
+  draw({ uniforms }: { uniforms: { layerIndex?: number } }) {
     const { minShapeArea, smallest } = this.props;
     const cutoff = areaCutoff(minShapeArea, this.context.viewport.scale);
     if (smallest >= cutoff) return;
@@ -103,7 +118,8 @@ export class PixelLayer extends ScatterplotLayer<unknown, { minShapeArea: number
     model.shaderInputs.setProps({ scatterplot: {
       stroked: false, filled: true, billboard: true, antialiasing: false, radiusUnits: 2, radiusScale: cutoff,
       radiusMinPixels: 0, radiusMaxPixels: 0, // corners at the centre: the shader places them
-      lineWidthUnits: 2, lineWidthScale: 1, lineWidthMinPixels: 0, lineWidthMaxPixels: 0,
+      lineWidthUnits: 2, lineWidthScale: uniforms.layerIndex ?? 0, // unused by filled marks: tells the shader the layer's place
+      lineWidthMinPixels: 0, lineWidthMaxPixels: 0,
     } });
     model.draw(this.context.renderPass);
   }

@@ -1,0 +1,14 @@
+{
+  "schema": "overview-shapes",
+  "version": "1",
+  "description": "Polygons of an overview, simplified for one level and triangulated: a tile, or polygons asked for by id. One Arrow IPC stream, one record batch, the columns of polygon-tile and the bounding-box area. The metadata key `omitted` of a tile lists the polygons left out of it, as in polygon-tile v2.",
+  "fields": [
+    {"name": "object_id", "type": "int64", "description": "Object id, 0 <= id < 2^53."},
+    {"name": "group", "type": "uint16", "description": "Group index within the layer."},
+    {"name": "coords", "type": "list<float32>", "description": "x, y interleaved, level-0 px; exterior ring then holes; rings not closed (no repeated first vertex)."},
+    {"name": "holes", "type": "list<uint32>", "description": "Vertex index (within this polygon) where each hole ring starts; empty without holes."},
+    {"name": "triangles", "type": "list<uint32>", "description": "Earcut triangle indices into this polygon's vertices, 3 per triangle."},
+    {"name": "area", "type": "float32", "description": "Area of the exact polygon's bounding box, level-0 px^2."}
+  ],
+  "metadata": ["schema", "version"]
+}

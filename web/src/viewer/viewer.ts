@@ -71,6 +71,8 @@ export class Viewer {
 
   constructor(parent: HTMLDivElement, private opts: ViewerOptions = {}) {
     this.deck = new Deck({
+      // layers are flat and drawn in order; WebGL keeps the state of the layer before unless told
+      parameters: { depthCompare: "always", depthWriteEnabled: false },
       parent,
       views: new OrthographicView({ id: "ortho", flipY: true }),
       viewState: this.vs,

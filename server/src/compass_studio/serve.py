@@ -17,6 +17,7 @@ from pathlib import Path
 
 import uvicorn
 
+from .annot import overview
 from .app import Dataset, create_app
 from .imaging.labels import (SyntheticLabels, classes_file_for, load_classes, pair_labels,
                               pair_with_image)
@@ -58,6 +59,16 @@ def slide_files(slide: Path) -> tuple[dict[str, Path], dict[str, Path]]:
             images[_id(p.name.removesuffix(".zarr"))] = p
     stores = {k: p for k, p in find_stores(slide.parent).items() if k == _id(name) or k.startswith(_id(name) + ".")}
     return images, stores
+
+
+def overview_places(store_id: str, store: Path, sidecar_dir: Path | None, read_only: bool) -> list[Path]:
+    """Where a store's overview is looked for; the first is where it is built."""
+    beside, user = store.with_name(overview.cache_name(store)), overview.user_cache_path(store)
+    if read_only:
+        return [user, beside]
+    if sidecar_dir:
+        return [sidecar_dir / (store_id + overview.SUFFIX), beside, user]
+    return [beside, user] if os.access(store.parent, os.W_OK) else [user, beside]
 
 
 def bundled_web() -> Path | None:
@@ -137,6 +148,13 @@ def main(argv: list[str] | None = None) -> None:
                     help="directory for sidecar curation databases, one per store, named "
                          "<ID>.curation.sqlite (default: next to each store)")
     ap.add_argument("--read-only", action="store_true", help="no sidecars: annotations cannot be edited")
+    ap.add_argument("--no-overview", action="store_true",
+                    help="do not build or use overviews (derived cache files that make zoomed-out views of "
+                         "large stores quick; default: built in the background next to each store as "
+                         "<NAME>.overview-cache.sqlite, in --sidecar-dir if given, or in the user's cache "
+                         "folder with --read-only or when the store's folder cannot be written)")
+    ap.add_argument("--build-overviews", action="store_true",
+                    help="build the missing overviews of the given stores now, and exit")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--allow-other-interfaces", action="store_true",
@@ -279,6 +297,12 @@ def main(argv: list[str] | None = None) -> None:
     images |= labels
     datasets = {}
     stores = found_stores | dict(a.annotations)
+    if a.build_overviews:
+        if a.no_overview or not stores:
+            ap.error("--build-overviews needs annotation stores" + (", and not --no-overview" if stores else ""))
+        raise SystemExit(0 if overview.build_now([
+            (k, overview.OverviewCache(Path(v), overview_places(k, Path(v), a.sidecar_dir, a.read_only)))
+            for k, v in stores.items()]) else 1)
     for k, v in stores.items():
         store = Path(v)
         sidecar = None
@@ -287,6 +311,8 @@ def main(argv: list[str] | None = None) -> None:
             d.mkdir(parents=True, exist_ok=True)
             sidecar = d / f"{k}.curation.sqlite"
         datasets[k] = Dataset.open(k, store, sidecar)
+        if not a.no_overview:
+            datasets[k].overview = overview.OverviewCache(store, overview_places(k, store, a.sidecar_dir, a.read_only))
     store_of = dict(a.annotations_of)
     for k in store_of:
         if k not in datasets:

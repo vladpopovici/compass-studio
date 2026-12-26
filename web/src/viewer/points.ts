@@ -57,7 +57,9 @@ export class PointBuffers {
               readonly positions: Float32Array, readonly groups: Uint32Array,
               readonly objectIds: ArrayLike<number | bigint>,
               /** polygon centres: bounding-box areas, level-0 px^2 */
-              readonly areas?: Float32Array) {
+              readonly areas?: Float32Array,
+              /** polygon centres: how many of the group are in the cell around each */
+              readonly counts?: Uint32Array) {
     this.count = groups.length;
     this.colors = new Uint8Array(4 * this.count);
     // one `data` object per buffer set: a new one makes deck re-upload every attribute
@@ -118,7 +120,7 @@ export class PointBuffers {
 
   pick(index: number): ObjectPick {
     return { layerId: this.info.id, objectId: this.objectId(index), group: this.groups[index], kind: this.kind,
-             x: this.positions[2 * index], y: this.positions[2 * index + 1] };
+             x: this.positions[2 * index], y: this.positions[2 * index + 1], ...(this.counts && { among: this.counts[index] }) };
   }
 
   /** Points per group index. */
@@ -165,7 +167,10 @@ export class PointBuffers {
       ...(filter ? { filterCategories: shown } : {}),
       ...(this.hiding ? { filterRange: [-0.5, 0.5] } : {}),
     };
-    if (this.areas) return new PixelLayer({ ...props, minShapeArea: style.minShapeArea, smallest: this.smallest });
+    if (this.areas) return new PixelLayer({
+      ...props,
+      parameters: { depthCompare: "less-equal", depthWriteEnabled: true }, // for picking, see bysize.ts
+      minShapeArea: style.minShapeArea, smallest: this.smallest });
     return new ScatterplotLayer({
       ...props,
       // common units are level-0 px: true size in µm; at least 1 px across

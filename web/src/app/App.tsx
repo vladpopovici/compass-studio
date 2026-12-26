@@ -225,16 +225,16 @@ export function App() {
     setRight(true);
   }, []);
 
-  // a polygon picked as a pixel far out is known only by its centre: get its outline
+  // a polygon picked far out is known only by its centre or a simplified outline: get the exact one
   useEffect(() => {
     const ac = new AbortController();
     const want = new Map<string, number[]>();
-    for (const p of selection) if (p.kind === "polygon" && !p.shape) want.set(p.layerId, [...(want.get(p.layerId) ?? []), p.objectId]);
+    for (const p of selection) if (p.kind === "polygon" && (!p.shape || p.approx)) want.set(p.layerId, [...(want.get(p.layerId) ?? []), p.objectId]);
     for (const [layerId, ids] of want)
       getJSON<{ features: { id: number; geometry: Geometry; properties: { group: number } }[] }>(
         `layers/${encodeURIComponent(layerId)}/features?ids=${ids.slice(0, 1000).join(",")}`, ac.signal).then((r) => {
         const got = new Map(r.features.map((f) => [f.id, featurePick(layerId, { id: f.id, group: f.properties.group, geometry: f.geometry })]));
-        setSelection((old) => old.map((p) => (p.layerId === layerId && !p.shape && got.get(p.objectId)) || p));
+        setSelection((old) => old.map((p) => (p.layerId === layerId && (!p.shape || p.approx) && got.get(p.objectId)) || p));
       }, () => undefined); // the mark at its centre stays
     return () => ac.abort();
   }, [selection]);

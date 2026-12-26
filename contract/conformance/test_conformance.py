@@ -12,6 +12,7 @@ Runs the Python server in-process on a small synthetic store (from
 
 import json
 import re
+import time
 from pathlib import Path
 
 import pyarrow as pa
@@ -22,6 +23,7 @@ from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
+from compass_studio.annot.overview import OverviewCache
 from compass_studio.app import Dataset, create_app
 from compass_studio.imaging.channels import SyntheticChannels
 from compass_studio.imaging.labels import SyntheticLabels
@@ -122,6 +124,7 @@ def api(tmp_path_factory):
                             region_vertices=(150, 300), region_radius_px=(80.0, 200.0), attrs=4, lines=5),
              arrow=False, log=lambda m: None)
     ds = Dataset.open("conf", d / "c.ann.sqlite", d / "conf.curation.sqlite")
+    ds.overview = OverviewCache(d / "c.ann.sqlite", [d / "c.overview-cache.sqlite"])
     labels = SyntheticLabels(2000, 1000)
     labels.aligned_to = "img"
     labels.classes = [{"value": 1, "name": "one", "color": "#112233"}, {"value": 2, "name": "two", "color": None}]
@@ -212,6 +215,23 @@ def test_scenario(api):
     a.get(f"/layers/{regions['id']}/polygons?ids=x")  # 400
     a.get("/layers/nope/polygons?ids=1")  # 404
     a.get(f"/layers/{regions['id']}/tiles/3/0/0?max_vertices=1")  # 400
+    # overviews (1.9.0)
+    for _ in range(300):
+        if a.get(f"/stores/{sid}").json()["overview"] != "building":
+            break
+        time.sleep(0.1)
+    ov = a.get(f"/layers/{regions['id']}").json()["overview"]
+    lv = ov["levels"][0]
+    ot = check_arrow(a.get(f"/layers/{cells['id']}/overview/{lv}/0/0/centres"), "overview-centres")
+    assert 0 < ot.num_rows <= cells["counts"]["polygon"]
+    os = check_arrow(a.get(f"/layers/{regions['id']}/overview/{lv}/0/0/shapes"), "overview-shapes")
+    assert os.num_rows == regions["counts"]["polygon"] and json.loads(os.schema.metadata[b"omitted"]) == []
+    check_arrow(a.get(f"/layers/{regions['id']}/overview/{lv}/polygons?ids=1,2"), "overview-shapes")
+    a.get(f"/layers/{regions['id']}/overview/{lv}/polygons?ids=x")  # 400
+    a.get(f"/layers/{regions['id']}/overview/{lv}/99/0/shapes")  # 404
+    a.get(f"/layers/{regions['id']}/overview/0/polygons?ids=1")  # 404: no such level
+    assert a.get(f"/layers/{points['id']}/overview/{lv}/0/0/centres").status_code == 410
+    assert a.get(f"/layers/{points['id']}/overview/{lv}/polygons?ids=1").status_code == 410
     ids = ",".join(str(i) for i in t["object_id"].to_pylist()[:3])
     a.get(f"/layers/{cells['id']}/features?ids={ids}")
     a.get(f"/layers/{cells['id']}/objects?ids={ids}")

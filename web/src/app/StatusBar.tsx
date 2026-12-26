@@ -29,7 +29,7 @@ export function StatusBar({ viewer, image, view: viewLive, cursor: cursorLive, h
     if (!pick) return "";
     const l = layers.get(pick.layerId);
     const g = l?.groups.find((x) => x.index === pick.group);
-    return `${l?.name ?? pick.layerId} › ${g?.name ?? pick.group} #${pick.objectId}`;
+    return `${l?.name ?? pick.layerId} › ${g?.name ?? pick.group} #${pick.objectId}${pick.among! > 1 ? ` (1 of about ${pick.among!.toLocaleString("en")} here)` : ""}`;
   }, [pick, layers]);
 
   const labels = useMemo(() => {

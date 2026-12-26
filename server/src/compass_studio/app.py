@@ -12,6 +12,8 @@ restores Starlette's pool for comparison.
 Annotation queries and encoding run in ``annotation_processes`` processes
 (``annot/work.py``; 0: in the tile threads), so that they do not hold up
 image tiles. Large polygons are decoded and triangulated once and cached.
+Zoomed out, a store layer is also served from its overview, a derived cache
+file (``annot/overview.py``) built in the background by one more process.
 
 Annotation stores are served together with their sidecar (one sidecar per
 store, D8). Layer ids on the wire are strings: ``{store}:{layer}`` for the
@@ -38,13 +40,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from starlette.concurrency import run_in_threadpool
 
-from .annot import work
+from .annot import overview as ov, work
 from .annot.sidecar import Conflict, Sidecar, saved_revision, unsaved_entries
 from .annot.store import (CENTROID_TILE_VERSION, ID_LIMIT, LINE_LAYER_VERSION, POINT_LAYER_VERSION,
                           POLYGON_SET_VERSION, POLYGON_TILE_OMITTED_VERSION, POLYGON_TILE_VERSION,
@@ -52,12 +55,14 @@ from .annot.store import (CENTROID_TILE_VERSION, ID_LIMIT, LINE_LAYER_VERSION, P
 from .imaging.pyramid import Pyramid
 from .imaging.tilecache import TileCache
 
-API_VERSION = "1.8.0"
+API_VERSION = "1.9.0"
 TILE = 512
 LARGE_VERTICES = 1000  # polygons above this are decoded and triangulated once, then cached
 MIN_MAX_VERTICES = 100  # smallest accepted ?max_vertices=
 POLYGON_MAX_LEVEL = 3  # S4: polygons up to level 3, centroids above
 NO_POLYGONS = polygon_schema().empty_table()
+NO_CENTRES = ov.encode_centres(np.zeros(0, np.int64), np.zeros(0), np.zeros((0, 2)), np.zeros(0), {})
+NO_SHAPES = ov.encode(ov.shapes_schema().empty_table(), {})
 ARROW = "application/vnd.apache.arrow.stream"
 _NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _MEDIA = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp", "bin": "application/octet-stream"}
@@ -124,6 +129,7 @@ class Dataset:
     edit_pool: ThreadPoolExecutor | None = None
     cache: dict = field(default_factory=dict)    # (layer id, kind, revision) -> whole-layer Arrow bytes
     aligned_to: str | None = None                # id of the image it annotates
+    overview: ov.OverviewCache | None = None  # None: turned off
 
     def size(self) -> tuple[int, int] | None:
         w, h = _int(self.store.meta.get("image_width")), _int(self.store.meta.get("image_height"))
@@ -173,10 +179,12 @@ def create_app(images: dict[str, Pyramid], token: str, allowed_hosts: set[str],
             t = threading.Thread(target=_watch, args=(watched, loop, subscribers, stop),
                                  name="revision-watch", daemon=True)
             t.start()
+        builder = ov.Builder([d.overview for d in datasets.values() if d.overview])
         workers.start([p for d in datasets.values() for p in (d.store.path, d.view and d.view.path) if p])
         yield
         stop.set()
         workers.close()
+        builder.close()
         if t:
             t.join(2)
 
@@ -208,10 +216,13 @@ def create_app(images: dict[str, Pyramid], token: str, allowed_hosts: set[str],
                 "tiles.area", "tiles.max_vertices", "events"]
         if any(d.sidecar for d in datasets.values()):
             caps += ["edit", "save"]
+        if any(d.overview for d in datasets.values()):
+            caps.append("overview")
         return {"api_version": API_VERSION, "capabilities": caps,
                 "schemas": {"point-layer": [POINT_LAYER_VERSION], "polygon-tile": [POLYGON_TILE_VERSION, POLYGON_TILE_OMITTED_VERSION],
                             "polygon-set": [POLYGON_SET_VERSION],
-                            "centroid-tile": [CENTROID_TILE_VERSION], "line-layer": [LINE_LAYER_VERSION]}}
+                            "centroid-tile": [CENTROID_TILE_VERSION], "line-layer": [LINE_LAYER_VERSION],
+                            "overview-centres": [ov.CENTRES_VERSION], "overview-shapes": [ov.SHAPES_VERSION]}}
 
     # -- images -----------------------------------------------------------
 
@@ -311,10 +322,13 @@ def create_app(images: dict[str, Pyramid], token: str, allowed_hosts: set[str],
         return {"id": ds.id, "name": m.get("name") or ds.id,
                 "image_width": _int(m.get("image_width")), "image_height": _int(m.get("image_height")),
                 "mpp": _float(m.get("mpp")), "editable": ds.sidecar is not None, "revision": ds.revision(),
-                "aligned_to": ds.aligned_to}
+                "aligned_to": ds.aligned_to, "overview": ds.overview.state() if ds.overview else "off"}
 
     def _layer_info(ds: Dataset, view: AnnotationStore, lid: int, editable: bool) -> dict:
         forked = None
+        o = ds.overview.get() if ds.overview and not editable else None
+        if o and lid not in view._counts and lid in o.counts:
+            view._counts[lid] = o.counts[lid]
         if editable:
             row = view._conn.execute("SELECT source_layer_id FROM cs_forks WHERE layer_id = ?", (lid,)).fetchone()
             forked = f"{ds.id}:{row[0]}" if row else None
@@ -323,6 +337,7 @@ def create_app(images: dict[str, Pyramid], token: str, allowed_hosts: set[str],
                 "groups": [{"id": g.id, "name": g.name, "index": g.index} for g in view.groups[lid]],
                 "counts": view.counts(lid), "polygon_max_level": POLYGON_MAX_LEVEL,
                 "revision": ds.revision() if editable else 0,
+                "overview": {"levels": o.levels[lid], "min_area": ov.MIN_AREA} if o and lid in o.levels else None,
                 **({"saved_revision": saved_revision(view._conn, lid),
                     "unsaved": len(unsaved_entries(view._conn, lid))} if editable else {})}
 
@@ -453,6 +468,43 @@ def create_app(images: dict[str, Pyramid], token: str, allowed_hosts: set[str],
         body = await in_pool(lambda: merge_polygons([NO_POLYGONS, *map(work.read_ipc, parts)], meta))
         cache = "private, no-cache" if editable else "private, max-age=3600"
         return Response(body, media_type=ARROW, headers={"ETag": f'"{layer_id}@{rev}"', "Cache-Control": cache})
+
+    def _overview(layer_id: str, level: int) -> tuple[ov.Overview, int, Dataset]:
+        ds, _, lid, editable = _resolve(layer_id)
+        o = ds.overview.get() if ds.overview and not editable else None
+        if o is None or lid not in o.levels:
+            raise HTTPException(410, "this layer has no overview (now): use its tiles")
+        if level not in o.levels[lid]:
+            raise HTTPException(404, "no such level")
+        return o, lid, ds
+
+    def _overview_response(body: bytes) -> Response:
+        return Response(body, media_type=ARROW, headers={"Cache-Control": "private, no-cache"})
+
+    @app.get("/api/v1/layers/{layer_id}/overview/{level}/polygons")
+    async def overview_polygons(layer_id: str, level: int, ids: str):
+        oids = _ids(ids)
+
+        def read():
+            o, lid, _ = _overview(layer_id, level)
+            parts = [work.read_ipc(b) for b in o.polygons(lid, level, oids)]
+            return ov.encode(pa.concat_tables([ov.shapes_schema().empty_table(),
+                                                     *(t.replace_schema_metadata(None) for t in parts)]), {"level": level})
+        return _overview_response(await in_pool(read))
+
+    @app.get("/api/v1/layers/{layer_id}/overview/{level}/{col}/{row}/{kind}")
+    async def overview_tile(layer_id: str, level: int, col: int, row: int, kind: str):
+        if kind not in ("centres", "shapes"):
+            raise HTTPException(404, "centres or shapes")
+
+        def read():
+            o, lid, ds = _overview(layer_id, level)
+            side = TILE * 2 ** level
+            w, h = _int(ds.store.meta.get("image_width")), _int(ds.store.meta.get("image_height"))
+            if col < 0 or row < 0 or (w and col * side >= w) or (h and row * side >= h):
+                raise HTTPException(404, "no such tile")
+            return o.tile(lid, level, kind, col, row) or (NO_CENTRES if kind == "centres" else NO_SHAPES)
+        return _overview_response(await in_pool(read))
 
     def _ids(ids: str) -> list[int]:
         try:

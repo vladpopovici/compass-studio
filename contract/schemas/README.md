@@ -12,6 +12,8 @@ conformance tests check the server against these files.
 | `polygon-tile` | 2 | the same requests with `max_vertices` (since API 1.8.0): larger polygons are left out and listed in the metadata key `omitted` |
 | `polygon-set` | 1 | `GET /layers/{id}/polygons?ids=` (since API 1.8.0) |
 | `centroid-tile` | 1 | the same endpoint above `polygon_max_level`, or at any level with `max_area` (since API 1.5.0) |
+| `overview-centres` | 1 | `GET /layers/{id}/overview/{level}/{col}/{row}/centres` (since API 1.9.0) |
+| `overview-shapes` | 1 | `GET /layers/{id}/overview/{level}/{col}/{row}/shapes` and `/overview/{level}/polygons?ids=` (since API 1.9.0) |
 | `line-layer` | 1 | `GET /layers/{id}/lines` (since API 1.4.0) |
 
 Rules:

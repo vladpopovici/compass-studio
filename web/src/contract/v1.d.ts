@@ -346,6 +346,71 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/layers/{layer_id}/overview/{level}/{col}/{row}/{kind}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                layer_id: components["parameters"]["LayerId"];
+                /** @description One of `Layer.overview.levels`. */
+                level: number;
+                col: number;
+                row: number;
+                kind: "centres" | "shapes";
+            };
+            cookie?: never;
+        };
+        /**
+         * Overview tile of a read-only layer (thinned and simplified)
+         * @description Since 1.9.0 (capability `overview`), on the grid of the layer's tiles.
+         *     With a pixel of `2^level` level-0 px, the finest of the level:
+         *     `centres` are polygons whose bounding box covers less than
+         *     `Layer.overview.min_area` px^2, thinned to one per group and half
+         *     pixel, the one with the highest id (`overview-centres` v1, with how many of the group the surrounding
+         *     pixel holds);
+         *     `shapes` are all others whose bounding box meets the tile, with
+         *     rings simplified to half a pixel and small holes dropped
+         *     (`overview-shapes` v1). Shapes with many vertices are left out and
+         *     listed as in `polygon-tile` v2. Ids are real; exact outlines come
+         *     from the other endpoints. 410 when the layer has no overview (any
+         *     more): the store changed, or it is not built yet; use the tiles.
+         */
+        get: operations["getOverviewTile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/layers/{layer_id}/overview/{level}/polygons": {
+        parameters: {
+            query: {
+                /** @description Comma-separated object ids, 1 to 1000. */
+                ids: components["parameters"]["Ids"];
+            };
+            header?: never;
+            path: {
+                layer_id: components["parameters"]["LayerId"];
+                level: number;
+            };
+            cookie?: never;
+        };
+        /**
+         * Simplified polygons by id (those left out of overview tiles)
+         * @description Since 1.9.0. `overview-shapes` v1. Ids that no overview tile of the
+         *     level lists are left out.
+         */
+        get: operations["getOverviewPolygons"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/layers/{layer_id}/features": {
         parameters: {
             query: {
@@ -703,6 +768,12 @@ export interface components {
              *     server paired it with none. Since 1.3.0; absent from older servers.
              */
             aligned_to?: string | null;
+            /**
+             * @description Since 1.9.0. State of the store's overview: `ready` (see
+             *     `Layer.overview`), `building` (ask again in a few seconds) or `off`.
+             * @enum {string}
+             */
+            overview?: "ready" | "building" | "off";
         };
         Group: {
             /** @description Group id used in edit operations. */
@@ -726,6 +797,16 @@ export interface components {
             /** @description Highest tile level returning polygons; centroids above. */
             polygon_max_level: number;
             revision: number;
+            /** @description Since 1.9.0. What the layer's overview offers; null without one (yet), and for editable layers. */
+            overview?: {
+                levels: number[];
+                /**
+                 * @description Bounding-box area, in px^2 at the finest zoom of a level, below which
+                 *     polygons are only in `centres`. A client drawing outlines of
+                 *     smaller polygons needs the tiles.
+                 */
+                min_area: number;
+            } | null;
             /** @description Editable layers, since 1.6.0. Store revision of the layer's save point (its creation or fork, or the last save). */
             saved_revision?: number;
             /** @description Editable layers, since 1.6.0. Number of committed batches that changed the layer after its save point. */
@@ -858,6 +939,15 @@ export interface components {
         };
         /** @description No such resource */
         NotFound: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description No longer available */
+        Gone: {
             headers: {
                 [name: string]: unknown;
             };
@@ -1256,6 +1346,64 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    getOverviewTile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                layer_id: components["parameters"]["LayerId"];
+                /** @description One of `Layer.overview.levels`. */
+                level: number;
+                col: number;
+                row: number;
+                kind: "centres" | "shapes";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Overview tile (possibly empty) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/vnd.apache.arrow.stream": string;
+                };
+            };
+            404: components["responses"]["NotFound"];
+            410: components["responses"]["Gone"];
+        };
+    };
+    getOverviewPolygons: {
+        parameters: {
+            query: {
+                /** @description Comma-separated object ids, 1 to 1000. */
+                ids: components["parameters"]["Ids"];
+            };
+            header?: never;
+            path: {
+                layer_id: components["parameters"]["LayerId"];
+                level: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Polygons */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/vnd.apache.arrow.stream": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            410: components["responses"]["Gone"];
         };
     };
     getFeatures: {

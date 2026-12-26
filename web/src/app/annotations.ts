@@ -12,6 +12,8 @@ import type { LayerState, WholeLoad } from "./LayersPanel";
 
 type Store = Schemas["Store"];
 
+const OVERVIEW_POLL_MS = 2000;
+
 interface Sources { points?: PointSource; lines?: LineSource; polygons?: PolygonSource }
 
 export function useAnnotations(imageId: string | null) {
@@ -30,6 +32,7 @@ export function useAnnotations(imageId: string | null) {
     const s = made.get(l.id) ?? {};
     made.set(l.id, s);
     if (l.counts.polygon && !s.polygons) s.polygons = new PolygonSource(l);
+    s.polygons?.setOverview(l.overview ?? null);
     const whole: ["points" | "lines", PointSource | LineSource][] = [];
     if (l.counts.point && !s.points) whole.push(["points", (s.points = new PointSource(l))]);
     if (l.counts.polyline && !s.lines) whole.push(["lines", (s.lines = new LineSource(l))]);
@@ -82,6 +85,18 @@ export function useAnnotations(imageId: string | null) {
     if (!c) return [];
     return (await fetchLayers(c.imageId, c.ac)) ?? [];
   }, [fetchLayers]);
+
+  // overviews are built in the background after the first opening: take them up when they are ready
+  useEffect(() => {
+    const building = stores.filter((s) => s.overview === "building").map((s) => s.id);
+    if (!building.length) return;
+    const t = setInterval(() => {
+      getJSON<Store[]>("stores").then((now) => {
+        if (now.some((s) => building.includes(s.id) && s.overview !== "building")) return refresh();
+      }).catch(() => undefined); // asked again in a moment
+    }, OVERVIEW_POLL_MS);
+    return () => clearInterval(t);
+  }, [stores, refresh]);
 
   const setStyle = useCallback((id: string, s: AnnStyle) => setStyles((o) => ({ ...o, [id]: s })), []);
 

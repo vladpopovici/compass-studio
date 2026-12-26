@@ -1,0 +1,13 @@
+{
+  "schema": "overview-centres",
+  "version": "1",
+  "description": "Bounding-box centres of small polygons in an overview tile, thinned to one per group and half pixel of the finest zoom of the level. One Arrow IPC stream, one record batch, in ascending order of `count`; equal counts: later groups first, then by object id. Drawn in order, the most frequent of the groups shown is on top.",
+  "fields": [
+    {"name": "object_id", "type": "int64", "description": "Object id, 0 <= id < 2^53."},
+    {"name": "x", "type": "float32", "description": "Level-0 px."},
+    {"name": "y", "type": "float32", "description": "Level-0 px."},
+    {"name": "group", "type": "uint16", "description": "Group index within the layer."},
+    {"name": "count", "type": "uint32", "description": "Small polygons of the group in the surrounding pixel of the coarsest zoom of the level (2 * 2^level level-0 px)."}
+  ],
+  "metadata": ["schema", "version"]
+}
