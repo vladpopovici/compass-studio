@@ -30,8 +30,8 @@ from compass_studio.synth.generate import Params, generate
 
 HERE = Path(__file__).parent
 SPEC = yaml.safe_load((HERE.parent / "openapi.yaml").read_text())
-SCHEMAS = {json.loads(p.read_text())["schema"]: json.loads(p.read_text())
-           for p in (HERE.parent / "schemas").glob("*.v1.json")}
+SCHEMAS = {(s["schema"], s["version"]): s
+           for s in (json.loads(p.read_text()) for p in (HERE.parent / "schemas").glob("*.v*.json"))}
 REGISTRY = Registry().with_resource("urn:spec", Resource.from_contents(SPEC, default_specification=DRAFT202012))
 TOKEN, HOST = "conformance", "127.0.0.1:8765"
 PREFIX = SPEC["servers"][0]["url"]
@@ -99,15 +99,15 @@ class Checked:
         return self.request("POST", url, **kw)
 
 
-def check_arrow(r, expect: str | None = None) -> pa.Table:
+def check_arrow(r, expect: str | None = None, version: str = "1") -> pa.Table:
     t = pa.ipc.open_stream(r.content).read_all()
     md = {k.decode(): v.decode() for k, v in (t.schema.metadata or {}).items()}
     name = md.get("schema")
-    assert name in SCHEMAS, f"unknown binary schema {name!r}"
+    assert (name, md.get("version")) in SCHEMAS, f"unknown binary schema {name!r} {md.get('version')!r}"
+    assert md["version"] == version
     if expect:
         assert name == expect
-    spec = SCHEMAS[name]
-    assert md.get("version") == spec["version"]
+    spec = SCHEMAS[name, version]
     assert [f.name for f in t.schema] == [f["name"] for f in spec["fields"]]
     for f, s in zip(t.schema, spec["fields"]):
         assert f.type == ARROW_TYPES[s["type"]], f"{name}.{f.name}: {f.type} != {s['type']}"
@@ -119,7 +119,7 @@ def check_arrow(r, expect: str | None = None) -> pa.Table:
 def api(tmp_path_factory):
     d = tmp_path_factory.mktemp("conf")
     generate(d, "c", Params(width=3000, height=1500, points=300, cells=200, regions=2,
-                            region_vertices=(40, 80), region_radius_px=(80.0, 200.0), attrs=4, lines=5),
+                            region_vertices=(150, 300), region_radius_px=(80.0, 200.0), attrs=4, lines=5),
              arrow=False, log=lambda m: None)
     ds = Dataset.open("conf", d / "c.ann.sqlite", d / "conf.curation.sqlite")
     labels = SyntheticLabels(2000, 1000)
@@ -148,8 +148,8 @@ def test_routes_match_spec(api):
 def test_scenario(api):
     a = api
     info = a.get("/info").json()
-    for name, spec in SCHEMAS.items():
-        assert spec["version"] in info["schemas"][name]
+    for name, version in SCHEMAS:
+        assert version in info["schemas"][name]
 
     imgs = a.get("/images").json()
     a.get(f"/images/{imgs[0]['id']}")
@@ -201,6 +201,17 @@ def test_scenario(api):
     t = check_arrow(a.get(f"/layers/{cells['id']}/tiles/0/0/0"), "polygon-tile")
     check_arrow(a.get(f"/layers/{cells['id']}/tiles/{cells['polygon_max_level'] + 1}/0/0"), "centroid-tile")
     a.get(f"/layers/{cells['id']}/tiles/0/99/0")
+    # polygons with many vertices once instead of in every tile (1.8.0)
+    regions = next(lv for lv in layers if 0 < lv["counts"].get("polygon", 0) < 100)
+    whole = check_arrow(a.get(f"/layers/{regions['id']}/tiles/3/0/0"), "polygon-tile")
+    part = check_arrow(a.get(f"/layers/{regions['id']}/tiles/3/0/0?max_vertices=100"), "polygon-tile", "2")
+    omitted = [i for i, _ in json.loads(part.schema.metadata[b"omitted"])]
+    assert sorted(omitted + part["object_id"].to_pylist()) == whole["object_id"].to_pylist() and omitted
+    sent = check_arrow(a.get(f"/layers/{regions['id']}/polygons?ids={','.join(map(str, omitted))}"), "polygon-set")
+    assert sent["object_id"].to_pylist() == sorted(omitted)
+    a.get(f"/layers/{regions['id']}/polygons?ids=x")  # 400
+    a.get("/layers/nope/polygons?ids=1")  # 404
+    a.get(f"/layers/{regions['id']}/tiles/3/0/0?max_vertices=1")  # 400
     ids = ",".join(str(i) for i in t["object_id"].to_pylist()[:3])
     a.get(f"/layers/{cells['id']}/features?ids={ids}")
     a.get(f"/layers/{cells['id']}/objects?ids={ids}")

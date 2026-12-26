@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: CompassStudio
-  version: 1.7.0
+  version: 1.8.0
   summary: Contract between the CompassStudio server and its browser client.
   description: |
     Frozen 2026-11-13 (decision log D2). Under `/api/v1` only backward-compatible
@@ -28,6 +28,11 @@ info:
     ("rgb" or "channels") and `Image.channel_defaults`; tiles of
     multichannel images are `bin` with a `channel` query parameter (one raw
     plane); `GET /images/{id}/histogram`; capability `channels`.
+    1.8.0 (2026-12-26, additive): polygon tiles take `max_vertices`, which
+    leaves out polygons with more vertices and lists them (`polygon-tile`
+    v2); `GET /layers/{id}/polygons` returns polygons by id (`polygon-set`
+    v1); capability `tiles.max_vertices`. Requests without `max_vertices`
+    are answered as before (`polygon-tile` v1, complete).
 
     Conventions:
     - Coordinates are level-0 pixels of the image; microns via `mpp`.
@@ -319,6 +324,15 @@ paths:
         overlap. Above `polygon_max_level` clients should scale `min_area`
         with the level (for example a fixed on-screen size), so that tiles
         stay small. Giving both is a 400.
+
+        Since 1.8.0 (capability `tiles.max_vertices`) `max_vertices` leaves
+        polygons with more vertices out of a polygon tile. The payload is then
+        `polygon-tile` v2, whose metadata key `omitted` lists them as
+        `[[object id, vertices], ...]` (JSON; empty if none). The server may
+        count vertices from the stored size, so the count is approximate and
+        the list decides. Clients fetch the omitted polygons once with
+        `GET /layers/{layer_id}/polygons`, however many tiles they meet. It
+        has no effect on centroid tiles.
       operationId: getLayerTile
       parameters:
         - name: min_area
@@ -329,11 +343,35 @@ paths:
           in: query
           required: false
           schema: { type: number, minimum: 0 }
+        - name: max_vertices
+          in: query
+          required: false
+          schema: { type: integer, minimum: 100 }
       responses:
         "200":
           description: Polygon or centroid tile
           content:
             application/vnd.apache.arrow.stream: { schema: { type: string, format: binary } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /layers/{layer_id}/polygons:
+    parameters:
+      - $ref: "#/components/parameters/LayerId"
+      - $ref: "#/components/parameters/Ids"
+    get:
+      tags: [annotations]
+      summary: Polygons by id, triangulated (those omitted from tiles)
+      description: |
+        Since 1.8.0. Arrow `polygon-set` v1: the columns of `polygon-tile`, in
+        object-id order. Ids that are not polygons of the layer are left out.
+      operationId: getPolygons
+      responses:
+        "200":
+          description: Polygons
+          content:
+            application/vnd.apache.arrow.stream: { schema: { type: string, format: binary } }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
 
   /layers/{layer_id}/features:

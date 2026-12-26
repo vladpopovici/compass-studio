@@ -1,0 +1,13 @@
+{
+  "schema": "polygon-tile",
+  "version": "2",
+  "description": "As version 1, without the polygons above the requested max_vertices: the metadata key omitted lists them as a JSON array of [object id, vertices] (the count is approximate). Sent only for requests with max_vertices.",
+  "fields": [
+    {"name": "object_id", "type": "int64", "description": "Object id, 0 <= id < 2^53. May repeat across tiles."},
+    {"name": "group", "type": "uint16", "description": "Group index within the layer."},
+    {"name": "coords", "type": "list<float32>", "description": "x, y interleaved, level-0 px; exterior ring then holes; rings not closed (no repeated first vertex)."},
+    {"name": "holes", "type": "list<uint32>", "description": "Vertex index (within this polygon) where each hole ring starts; empty without holes."},
+    {"name": "triangles", "type": "list<uint32>", "description": "Earcut triangle indices into this polygon's vertices, 3 per triangle."}
+  ],
+  "metadata": ["schema", "version", "layer_id", "revision", "level", "col", "row", "omitted"]
+}

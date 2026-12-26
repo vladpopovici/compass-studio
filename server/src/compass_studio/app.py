@@ -9,6 +9,10 @@ threads, one per available CPU by default: against Starlette's default
 and encode times flat under load (S1, 2026-11-13). ``tile_threads=0``
 restores Starlette's pool for comparison.
 
+Annotation queries and encoding run in ``annotation_processes`` processes
+(``annot/work.py``; 0: in the tile threads), so that they do not hold up
+image tiles. Large polygons are decoded and triangulated once and cached.
+
 Annotation stores are served together with their sidecar (one sidecar per
 store, D8). Layer ids on the wire are strings: ``{store}:{layer}`` for the
 read-only store and ``{store}:edit:{layer}`` for sidecar layers. Edits run on
@@ -40,16 +44,20 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from starlette.concurrency import run_in_threadpool
 
+from .annot import work
 from .annot.sidecar import Conflict, Sidecar, saved_revision, unsaved_entries
 from .annot.store import (CENTROID_TILE_VERSION, ID_LIMIT, LINE_LAYER_VERSION, POINT_LAYER_VERSION,
-                          POLYGON_TILE_VERSION, AnnotationStore, centroid_tile, encode_ipc, line_layer,
-                          point_layer, polygon_tile)
+                          POLYGON_SET_VERSION, POLYGON_TILE_OMITTED_VERSION, POLYGON_TILE_VERSION,
+                          AnnotationStore, merge_polygons, polygon_schema)
 from .imaging.pyramid import Pyramid
 from .imaging.tilecache import TileCache
 
-API_VERSION = "1.7.0"
+API_VERSION = "1.8.0"
 TILE = 512
+LARGE_VERTICES = 1000  # polygons above this are decoded and triangulated once, then cached
+MIN_MAX_VERTICES = 100  # smallest accepted ?max_vertices=
 POLYGON_MAX_LEVEL = 3  # S4: polygons up to level 3, centroids above
+NO_POLYGONS = polygon_schema().empty_table()
 ARROW = "application/vnd.apache.arrow.stream"
 _NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _MEDIA = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp", "bin": "application/octet-stream"}
@@ -79,6 +87,19 @@ class Guard:
                 not secrets.compare_digest(h.get(b"authorization", b""), self.auth):
             return await _reject(send, 401, b"unauthorized")
         return await self.app(scope, receive, send)
+
+
+async def _unless_gone(request: Request, coro):
+    """Await ``coro``, but cancel it when the client has gone (an aborted request),
+    so that queued work nobody waits for does not hold up the rest."""
+    task = asyncio.ensure_future(coro)
+    try:
+        while not (await asyncio.wait({task}, timeout=0.1))[0]:
+            if await request.is_disconnected():
+                raise HTTPException(499, "client closed the request")
+        return task.result()
+    finally:
+        task.cancel()
 
 
 async def _reject(send, status: int, detail: bytes) -> None:
@@ -137,7 +158,8 @@ def create_app(images: dict[str, Pyramid], token: str, allowed_hosts: set[str],
                allowed_origins: set[str], results_dir: Path | None = None,
                web_dir: Path | None = None, spike_files: Path | None = None,
                tile_threads: int | None = None,
-               datasets: dict[str, Dataset] | None = None) -> FastAPI:
+               datasets: dict[str, Dataset] | None = None,
+               annotation_processes: int = 0) -> FastAPI:
     datasets = datasets or {}
     subscribers: set[asyncio.Queue] = set()
     stop = threading.Event()
@@ -151,8 +173,10 @@ def create_app(images: dict[str, Pyramid], token: str, allowed_hosts: set[str],
             t = threading.Thread(target=_watch, args=(watched, loop, subscribers, stop),
                                  name="revision-watch", daemon=True)
             t.start()
+        workers.start([p for d in datasets.values() for p in (d.store.path, d.view and d.view.path) if p])
         yield
         stop.set()
+        workers.close()
         if t:
             t.join(2)
 
@@ -172,16 +196,21 @@ def create_app(images: dict[str, Pyramid], token: str, allowed_hosts: set[str],
             return await asyncio.get_running_loop().run_in_executor(pool, fn)
         return await run_in_threadpool(fn)
 
+    workers = work.Workers(annotation_processes, in_pool)
+    large_polygons = work.PolygonCache()
+    app.state.workers, app.state.large_polygons = workers, large_polygons
+
     # -- info -------------------------------------------------------------
 
     @app.get("/api/v1/info")
     def info():
         caps = ["images", "tiles.jpg", "tiles.png", "tiles.webp", "labels", "tiles.bin", "channels", "annotations", "lines",
-                "tiles.area", "events"]
+                "tiles.area", "tiles.max_vertices", "events"]
         if any(d.sidecar for d in datasets.values()):
             caps += ["edit", "save"]
         return {"api_version": API_VERSION, "capabilities": caps,
-                "schemas": {"point-layer": [POINT_LAYER_VERSION], "polygon-tile": [POLYGON_TILE_VERSION],
+                "schemas": {"point-layer": [POINT_LAYER_VERSION], "polygon-tile": [POLYGON_TILE_VERSION, POLYGON_TILE_OMITTED_VERSION],
+                            "polygon-set": [POLYGON_SET_VERSION],
                             "centroid-tile": [CENTROID_TILE_VERSION], "line-layer": [LINE_LAYER_VERSION]}}
 
     # -- images -----------------------------------------------------------
@@ -337,47 +366,38 @@ def create_app(images: dict[str, Pyramid], token: str, allowed_hosts: set[str],
 
     async def _whole_layer(kind: str, layer_id: str, build) -> Response:
         """A whole-layer Arrow payload (points, lines), cached in memory per
-        (layer, kind, revision). ``build(view, lid, meta) -> RecordBatch``."""
+        (layer, kind, revision). ``build(view, lid, meta) -> bytes`` (from ``annot/work.py``)."""
         ds, view, lid, editable = _resolve(layer_id)
         rev = ds.revision() if editable else 0
-
-        def work():
-            key = (layer_id, kind, rev)
-            body = ds.cache.get(key)
-            if body is None:
-                body = encode_ipc(build(view, lid, dict(layer_id=layer_id, revision=rev)))
-                for k in [k for k in ds.cache if k[:2] == (layer_id, kind)]:
-                    del ds.cache[k]
-                ds.cache[key] = body
-            return body
-        body = await in_pool(work)
+        key = (layer_id, kind, rev)
+        body = ds.cache.get(key)
+        if body is None:
+            body = await workers.run(build, view, lid, dict(layer_id=layer_id, revision=rev), sync=editable)
+            for k in [k for k in ds.cache if k[:2] == (layer_id, kind)]:
+                del ds.cache[k]
+            ds.cache[key] = body
         return Response(body, media_type=ARROW, headers={"ETag": f'"{layer_id}@{rev}"',
                                                          "Cache-Control": "private, no-cache"})
 
-    def _points_batch(view, lid, meta):
-        ids, gids, xy = view.points(lid)
-        return point_layer(ids, view.group_index(lid, gids), xy, **meta)
-
-    def _lines_batch(view, lid, meta):
-        ids, gids, xy, starts = view.polylines(lid)
-        return line_layer(ids, view.group_index(lid, gids), xy, starts, **meta)
-
     @app.get("/api/v1/layers/{layer_id}/points")
     async def layer_points(layer_id: str):
-        return await _whole_layer("points", layer_id, _points_batch)
+        return await _whole_layer("points", layer_id, work.points)
 
     @app.get("/api/v1/layers/{layer_id}/lines")
     async def layer_lines(layer_id: str):
-        return await _whole_layer("lines", layer_id, _lines_batch)
+        return await _whole_layer("lines", layer_id, work.lines)
 
     @app.get("/api/v1/layers/{layer_id}/tiles/{level}/{col}/{row}")
-    async def layer_tile(layer_id: str, level: int, col: int, row: int,
-                         min_area: float | None = None, max_area: float | None = None):
+    async def layer_tile(request: Request, layer_id: str, level: int, col: int, row: int,
+                         min_area: float | None = None, max_area: float | None = None,
+                         max_vertices: int | None = None):
         ds, view, lid, editable = _resolve(layer_id)
         if min_area is not None and max_area is not None:
             raise HTTPException(400, "min_area and max_area are exclusive")
         if any(a is not None and not 0 <= a < float("inf") for a in (min_area, max_area)):
             raise HTTPException(400, "areas must be finite and non-negative")
+        if max_vertices is not None and max_vertices < MIN_MAX_VERTICES:
+            raise HTTPException(400, f"max_vertices must be at least {MIN_MAX_VERTICES}")
         if not 0 <= level <= 30 or col < 0 or row < 0:
             raise HTTPException(404, "no such tile")
         side = TILE * 2 ** level
@@ -388,14 +408,49 @@ def create_app(images: dict[str, Pyramid], token: str, allowed_hosts: set[str],
         rev = ds.revision() if editable else 0
         meta = dict(layer_id=layer_id, revision=rev, level=level, col=col, row=row)
 
-        def work():
+        async def build() -> bytes:
             # min_area: polygons at any level; max_area: centroids at any level
-            if min_area is not None or (max_area is None and level <= POLYGON_MAX_LEVEL):
-                b = view.polygons(lid, bbox, min_area=min_area)
-                return encode_ipc(polygon_tile(b, view.group_index(lid, b.group_ids), **meta))
-            ids, gids, xy = view.centroids(lid, bbox, max_area=max_area)
-            return encode_ipc(centroid_tile(ids, view.group_index(lid, gids), xy, **meta))
-        body = await in_pool(work)
+            if min_area is None and (max_area is not None or level > POLYGON_MAX_LEVEL):
+                return await workers.run(work.centres, view, lid, bbox, max_area, meta, sync=editable)
+            limit = LARGE_VERTICES if max_vertices is None else min(max_vertices, LARGE_VERTICES)
+            body, large = await workers.run(work.shapes, view, lid, bbox, min_area, limit, meta, sync=editable)
+            omitted = [[i, n] for i, n in large if max_vertices is not None and n > max_vertices]
+            keep = [i for i, n in large if max_vertices is None or n <= max_vertices]
+            if max_vertices is None and not keep:
+                return body
+            parts = await _large_polygons(ds, view, lid, editable, rev, keep)
+
+            def merge():
+                t = work.read_ipc(body)
+                md = dict(t.schema.metadata)
+                if max_vertices is not None:
+                    md |= {b"version": POLYGON_TILE_OMITTED_VERSION.encode(),
+                           b"omitted": json.dumps(omitted).encode()}
+                return merge_polygons([t, *map(work.read_ipc, parts)], md)
+            return await in_pool(merge)
+
+        body = await _unless_gone(request, build())
+        cache = "private, no-cache" if editable else "private, max-age=3600"
+        return Response(body, media_type=ARROW, headers={"ETag": f'"{layer_id}@{rev}"', "Cache-Control": cache})
+
+    async def _large_polygons(ds: Dataset, view: AnnotationStore, lid: int, editable: bool, rev: int,
+                              object_ids: list[int]) -> list[bytes]:
+        """One-polygon streams of the given polygons, each computed once per revision."""
+        got = await asyncio.gather(*(
+            large_polygons.get((ds.id, editable, rev, lid, i),
+                               lambda i=i: workers.run(work.polygon, view, lid, i, sync=editable))
+            for i in dict.fromkeys(object_ids)))
+        return [b for b in got if b is not None]
+
+    @app.get("/api/v1/layers/{layer_id}/polygons")
+    async def layer_polygons(request: Request, layer_id: str, ids: str):
+        ds, view, lid, editable = _resolve(layer_id)
+        oids = _ids(ids)
+        rev = ds.revision() if editable else 0
+        meta = {b"schema": b"polygon-set", b"version": POLYGON_SET_VERSION.encode(),
+                b"layer_id": layer_id.encode(), b"revision": str(rev).encode()}
+        parts = await _unless_gone(request, _large_polygons(ds, view, lid, editable, rev, oids))
+        body = await in_pool(lambda: merge_polygons([NO_POLYGONS, *map(work.read_ipc, parts)], meta))
         cache = "private, no-cache" if editable else "private, max-age=3600"
         return Response(body, media_type=ARROW, headers={"ETag": f'"{layer_id}@{rev}"', "Cache-Control": cache})
 

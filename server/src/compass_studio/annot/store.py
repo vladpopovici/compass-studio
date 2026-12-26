@@ -33,6 +33,8 @@ ID_LIMIT = 2**53
 
 POINT_LAYER_VERSION = "1"
 POLYGON_TILE_VERSION = "1"
+POLYGON_TILE_OMITTED_VERSION = "2"  # polygon-tile with an "omitted" metadata key (max_vertices)
+POLYGON_SET_VERSION = "1"
 CENTROID_TILE_VERSION = "1"
 LINE_LAYER_VERSION = "1"
 
@@ -181,6 +183,38 @@ class AnnotationStore:
     def polygons(self, layer_id: int, bbox: tuple[float, float, float, float],
                  decoder: str = "shapely", min_area: float | None = None) -> PolygonBatch:
         return decode_polygons(self.query_rows(layer_id, bbox, min_area=min_area), decoder)
+
+    def polygons_upto(self, layer_id: int, bbox: tuple[float, float, float, float], max_vertices: int,
+                      min_area: float | None = None) -> tuple[PolygonBatch, list[tuple[int, int]]]:
+        """As :meth:`polygons`, but polygons of more than about ``max_vertices``
+        vertices are not read: returned as (object id, vertices) instead. The count
+        comes from the size of the stored geometry (16 bytes per vertex), so ring
+        headers and closing vertices make it slightly high."""
+        x0, y0, x1, y1 = bbox
+        cond, extra = self._area_filter(min_area, None)
+        limit = 16 * max_vertices + 15
+        sql = (f"SELECT o.object_id, MIN(og.group_id), CASE WHEN length(o.wkb) <= {int(limit)} THEN o.wkb "
+               f"ELSE length(o.wkb) / 16 END "
+               f"FROM objects_rtree r "
+               f"CROSS JOIN objects o ON o.object_id = r.object_id "
+               f"CROSS JOIN object_groups og ON og.object_id = o.object_id "
+               f"WHERE r.max_x >= ? AND r.min_x <= ? AND r.max_y >= ? AND r.min_y <= ? {cond}"
+               f"AND o.type_code = ? AND og.group_id IN ({self._layer_groups(layer_id)}) "
+               f"GROUP BY o.object_id")
+        rows = self._conn.execute(sql, (x0, x1, y0, y1, *extra, POLYGON)).fetchall()
+        large = [(r[0], r[2]) for r in rows if isinstance(r[2], int)]
+        if large:
+            rows = [r for r in rows if not isinstance(r[2], int)]
+        return decode_polygons(rows), large
+
+    def polygons_by_id(self, layer_id: int, object_ids: list[int]) -> PolygonBatch:
+        """The given polygons of one layer (others are left out), by object id."""
+        q = ",".join("?" * len(object_ids))
+        return decode_polygons(self._conn.execute(
+            f"SELECT o.object_id, MIN(og.group_id), o.wkb FROM objects o "
+            f"JOIN object_groups og ON og.object_id = o.object_id "
+            f"WHERE o.object_id IN ({q}) AND o.type_code = ? AND og.group_id IN ({self._layer_groups(layer_id)}) "
+            f"GROUP BY o.object_id", (*object_ids, POLYGON)).fetchall())
 
     def centroids(self, layer_id: int, bbox: tuple[float, float, float, float], max_area: float | None = None):
         """Polygons whose bbox centre lies in ``bbox`` (half-open): (ids, group ids, xy).
@@ -380,6 +414,15 @@ def polygon_tile(batch: PolygonBatch, groups: np.ndarray,
     (x, y interleaved; exterior then holes; rings not closed), holes
     list<uint32> (vertex index where each hole starts, local), triangles
     list<uint32> (earcut indices, local). ``triangles`` may be precomputed."""
+    return _polygon_batch(batch, groups, triangles, _meta("polygon-tile", POLYGON_TILE_VERSION, meta))
+
+
+def polygon_set(batch: PolygonBatch, groups: np.ndarray, **meta) -> pa.RecordBatch:
+    """polygon-set v1: polygons asked for by id, with the columns of polygon-tile."""
+    return _polygon_batch(batch, groups, None, _meta("polygon-set", POLYGON_SET_VERSION, meta))
+
+
+def _polygon_batch(batch: PolygonBatch, groups: np.ndarray, triangles, metadata: dict) -> pa.RecordBatch:
     idx, toff = triangles or triangulate(batch.xy, batch.starts, batch.hole_starts)
     coords = pa.ListArray.from_arrays(pa.array((batch.starts * 2).astype(np.int32)),
                                       pa.array(batch.xy.astype(np.float32).ravel()))
@@ -390,10 +433,22 @@ def polygon_tile(batch: PolygonBatch, groups: np.ndarray,
     tris = pa.ListArray.from_arrays(pa.array(toff.astype(np.int32)), pa.array(idx, pa.uint32()))
     return pa.RecordBatch.from_arrays(
         [pa.array(batch.object_ids, pa.int64()), pa.array(groups, pa.uint16()), coords, holes, tris],
-        schema=pa.schema([("object_id", pa.int64()), ("group", pa.uint16()),
-                          ("coords", pa.list_(pa.float32())), ("holes", pa.list_(pa.uint32())),
-                          ("triangles", pa.list_(pa.uint32()))],
-                         metadata=_meta("polygon-tile", POLYGON_TILE_VERSION, meta)))
+        schema=polygon_schema(metadata))
+
+
+def polygon_schema(metadata: dict[bytes, bytes] | None = None) -> pa.Schema:
+    """Columns of polygon-tile and polygon-set."""
+    return pa.schema([("object_id", pa.int64()), ("group", pa.uint16()),
+                      ("coords", pa.list_(pa.float32())), ("holes", pa.list_(pa.uint32())),
+                      ("triangles", pa.list_(pa.uint32()))], metadata=metadata)
+
+
+def merge_polygons(tables: list[pa.Table], metadata: dict[bytes, bytes]) -> bytes:
+    """One Arrow stream (one record batch) of the polygons of several, in object-id order."""
+    t = pa.concat_tables([x.replace_schema_metadata(metadata) for x in tables])
+    if len(tables) > 1:
+        t = t.take(pa.array(np.argsort(t["object_id"].to_numpy(), kind="stable"))).combine_chunks()
+    return encode_ipc(t.to_batches()[0] if len(t) else pa.RecordBatch.from_pylist([], schema=t.schema))
 
 
 def centroid_tile(ids: np.ndarray, groups: np.ndarray, xy: np.ndarray, **meta) -> pa.RecordBatch:

@@ -147,6 +147,9 @@ def main(argv: list[str] | None = None) -> None:
                     help="image reader: direct shard reader where supported (auto) or zarr-python")
     ap.add_argument("--tile-threads", type=int, default=None,
                     help="tile read/encode threads (default: available CPUs; 0 = Starlette's pool)")
+    ap.add_argument("--annotation-processes", type=int, default=3,
+                    help="processes that query and encode annotations, so that they do not slow down "
+                         "image tiles (default: 3; 0: threads of the server)")
     ap.add_argument("--web", type=Path, help="built client directory to serve at / (default: the bundled client)")
     ap.add_argument("--no-web", action="store_true", help="serve the API only")
     ap.add_argument("--open", action="store_true", help="open the viewer in the default browser")
@@ -158,6 +161,8 @@ def main(argv: list[str] | None = None) -> None:
 
     if a.host != "127.0.0.1" and not a.allow_other_interfaces:
         ap.error("binding to other interfaces needs --allow-other-interfaces")
+    if not 0 <= a.annotation_processes <= 64:
+        ap.error("--annotation-processes: 0 to 64")
     if a.web is not None and not (a.web / "index.html").is_file():
         ap.error(f"--web {a.web}: no index.html; build the client first "
                  "(cd web && pnpm install && pnpm build)")
@@ -308,7 +313,7 @@ def main(argv: list[str] | None = None) -> None:
     hosts = {f"{a.host}:{a.port}", f"localhost:{a.port}"}
     origins = {f"http://{h}" for h in hosts} | set(a.allow_origin)
     app = create_app(images, token, hosts, origins, a.spike_results, web, a.spike_files,
-                     a.tile_threads, datasets)
+                     a.tile_threads, datasets, a.annotation_processes if datasets else 0)
 
     url = f"http://{a.host}:{a.port}/#token={token}"
     print(f"CompassStudio {_version()} on {url}" + ("" if web else " (API only)"), flush=True)
