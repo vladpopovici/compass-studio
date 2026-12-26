@@ -137,7 +137,7 @@ export class PointBuffers {
     this.colorVersion++;
   }
 
-  layer({ style, mpp, band }: DrawContext) {
+  layer({ style, mpp, band }: DrawContext, inView = true) {
     this.updateColors(style);
     const filter = this.info.groups.length <= MAX_FILTER_GROUPS;
     const hidden = new Set(style.hidden);
@@ -146,7 +146,7 @@ export class PointBuffers {
     return new ScatterplotLayer({
       id: this.deckId,
       data: this.data as never,
-      visible: style.visible,
+      visible: style.visible && inView,
       opacity: style.opacity,
       pickable: true,
       autoHighlight: true,

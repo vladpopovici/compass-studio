@@ -66,6 +66,8 @@ export class Viewer {
   /** editor layer (milestone 7), drawn on top */
   private overlay: Layer[] = [];
   private focus: string | null = null;
+  /** counts changes of `focus` (dimmed layers are copies) */
+  private epoch = 0;
 
   constructor(parent: HTMLDivElement, private opts: ViewerOptions = {}) {
     this.deck = new Deck({
@@ -185,6 +187,7 @@ export class Viewer {
   /** The working annotation layer: drawn above every other annotation, the
    * only one pickable; the others dimmed to `DIM`. `null`: none. */
   setFocus(focus: string | null) {
+    if (focus !== this.focus) this.epoch++;
     this.focus = focus;
     this.render();
   }
@@ -222,7 +225,7 @@ export class Viewer {
     const band = (this.band = bandAt(mpp, zoom).id);
     const top: Layer[] = [], f = this.focus;
     for (const { source, style } of this.annotations) {
-      const own = source.layers({ style, mpp, band, zoom });
+      const own = source.layers({ style, mpp, band, zoom, epoch: this.epoch });
       if (!f) layers.push(...own);
       else if (source.layerId === f) top.push(...own);
       else layers.push(...own.map((l) => l.clone({ opacity: (l.props.opacity ?? 1) * DIM, pickable: false })));

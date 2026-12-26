@@ -15,23 +15,29 @@
 // (centres of the others; each object in one tile), the same cutoff, so
 // nothing is fetched twice (contract 1.5.0).
 //
-// A polygon comes in every polygon tile its bounding box meets, so the
-// tiles in view (plus a one-tile ring) are merged into one set of buffers
-// per group with each polygon once, rebuilt when that set of tiles or the
-// cutoff changes. Large regions are never lost and nothing is drawn twice.
+// Buffers are kept in blocks, so that an arriving tile builds and uploads only
+// its own. A polygon comes in every polygon tile its bounding box meets, but
+// one that lies inside its tile comes in no other: those make the tile's own
+// block, built once. The few that cross a tile border, and whole tiles with
+// little in them, share one block with each polygon once, rebuilt when the
+// tiles in view change. So everything is drawn exactly once, whichever tiles
+// are loaded. At most BLOCKS_PER_FRAME are built in a frame, and the blocks of
+// tiles outside the view (the ring) are uploaded but not drawn.
 //
 // Polygons with many vertices (tissue outlines with thousands of holes) are
 // left out of the tiles (`max_vertices`, contract 1.8.0) and fetched once by
-// id, however many tiles they meet; merging treats them as one more tile.
+// id, however many tiles they meet; each batch of them is a block.
 //
 // Requests share one small limit over all layers (annqueue.ts). Those the
 // view no longer needs are aborted, failed ones tried again a few times.
 //
 // Polygons are drawn one SolidPolygonLayer (fill, server triangles) and one
-// PathLayer (outline rings) per group: DataFilterExtension categories draw
+// PathLayer (outline rings) per block and group: DataFilterExtension categories draw
 // nothing on binary SolidPolygonLayer data (S3), and per-group layers make
 // toggles and colour changes prop changes, with no buffer rewrite. Centres
-// are one point layer (PointBuffers), sized by the point bands.
+// are one point layer (PointBuffers) per block, sized by the point bands. Deck
+// layers are kept as long as their block and the style: deck skips the
+// comparison of properties for a layer it already has.
 
 import type { Layer } from "@deck.gl/core";
 import { PathLayer, SolidPolygonLayer } from "@deck.gl/layers";
@@ -53,23 +59,31 @@ const BATCH_IDS = 50;
 /** tries of a failing request, with a pause of RETRY_MS, then twice that, ... between them */
 const MAX_TRIES = 4;
 const RETRY_MS = 500;
+/** blocks built in one frame: building is quick, but deck then sets up and uploads their layers */
+const BLOCKS_PER_FRAME = 2;
+/** a tile with fewer vertices (and centres) than this has no block of its own */
+const LIGHT_TILE = 6000;
+/** a polygon this far inside its tile's square (level-0 px) is in no other tile */
+const MARGIN = 1;
 
 interface ShapeTile {
   kind: "shapes";
   n: number;
-  ids: BigInt64Array;
   groups: Uint16Array;
   coords: { offsets: Int32Array; values: Float32Array };
   holes: { offsets: Int32Array; values: Uint32Array };
   tris: { offsets: Int32Array; values: Uint32Array };
-  /** bounding box of each polygon's exterior ring: area (level-0 px^2) and centre, made on first use */
-  box?: { area: Float64Array; cx: Float32Array; cy: Float32Array };
+  /** object ids as numbers */
+  idn: Float64Array;
+  /** bounding box of each polygon's exterior ring: area (level-0 px^2) and centre, and whether it may
+   * come in other tiles too; made on first use */
+  box?: { area: Float64Array; cx: Float32Array; cy: Float32Array; crosses: Uint8Array };
 }
 
 interface CentreTile {
   kind: "centres";
   n: number;
-  ids: BigInt64Array;
+  idn: Float64Array;
   groups: Uint16Array;
   x: Float32Array;
   y: Float32Array;
@@ -82,7 +96,6 @@ type State = "queued" | "loading" | "ready" | "error";
 /** Something to fetch: a tile (`key`) or one large polygon (`id`). */
 interface Entry {
   state: State;
-  tile?: Tile;
   tries: number;
   /** set while loading; batched large polygons share one */
   ac?: AbortController;
@@ -90,14 +103,29 @@ interface Entry {
 
 interface TileEntry extends Entry {
   key: string;
+  tile?: Tile;
   used: number;
   /** large polygons left out of the tile */
   large: number[];
+  /** the square it covers, level-0 px */
+  square: Square;
+  /** its objects are drawn in the shared block */
+  light?: boolean;
 }
+
+type Square = [x0: number, y0: number, x1: number, y1: number];
 
 interface LargeEntry extends Entry {
   id: number;
   vertices: number;
+  /** the response it came in */
+  batch?: LargeBatch;
+}
+
+/** Large polygons that came together; drawn, and forgotten, together. */
+interface LargeBatch {
+  key: string;
+  tile: ShapeTile;
 }
 
 /** Polygons of one group, merged: rings drawn as outlines share the vertex buffer. */
@@ -120,6 +148,23 @@ interface GroupShapes {
   /** the rings with their first vertex repeated, for drawing (made on first use) */
   outline?: GroupPaths;
 }
+
+/** Polygons and centres drawn from buffers of their own. */
+interface Block {
+  /** number in deck layer ids */
+  n: number;
+  /** what it was built from: cutoff, version of the hidden objects, and for the shared block the tiles */
+  stamp: string;
+  /** the tile's square, to draw it only when in view (null: always) */
+  square: Square | null;
+  shapes: GroupShapes[];
+  centres: PointBuffers | null;
+  /** deck layers by group, then the centres; for one style and one call of `layers` after another */
+  deck?: { style: AnnStyle; key: string; call: number; groups: Map<number, Layer[]>; centres: Layer[] };
+}
+
+/** An object to draw: polygon `j` of a shape tile. */
+type Row = [ShapeTile, number];
 
 /** Rings closed by repeating their first vertex. deck closes `_pathType: "loop"`
  * paths only when it normalizes them, which it skips for binary data, so the
@@ -145,45 +190,58 @@ function closedRings(r: GroupPaths): GroupPaths {
 function parse(buf: Uint8Array): { tile: Tile; omitted: [number, number][] } {
   const t = tableFromIPC(buf);
   const schema = t.schema.metadata.get("schema");
-  const ids = t.getChild("object_id")!.toArray() as BigInt64Array;
+  const idn = Float64Array.from(t.getChild("object_id")!.toArray() as BigInt64Array, Number);
   const groups = t.getChild("group")!.toArray() as Uint16Array;
   if (schema === "polygon-tile" || schema === "polygon-set")
-    return { tile: { kind: "shapes", n: t.numRows, ids, groups, coords: listColumn<Float32Array>(t, "coords"),
+    return { tile: { kind: "shapes", n: t.numRows, idn, groups, coords: listColumn<Float32Array>(t, "coords"),
                      holes: listColumn<Uint32Array>(t, "holes"), tris: listColumn<Uint32Array>(t, "triangles") },
              omitted: JSON.parse(t.schema.metadata.get("omitted") ?? "[]") };
   if (schema === "centroid-tile")
-    return { tile: { kind: "centres", n: t.numRows, ids, groups, x: t.getChild("x")!.toArray() as Float32Array,
+    return { tile: { kind: "centres", n: t.numRows, idn, groups, x: t.getChild("x")!.toArray() as Float32Array,
                      y: t.getChild("y")!.toArray() as Float32Array }, omitted: [] };
   throw new Error(`unexpected tile schema ${schema}`);
 }
 
-const NO_TILE: CentreTile = { kind: "centres", n: 0, ids: new BigInt64Array(0), groups: new Uint16Array(0),
-                              x: new Float32Array(0), y: new Float32Array(0) };
-
-/** One polygon of a shape tile, as a tile (sharing its buffers). */
-function row(t: ShapeTile, j: number): ShapeTile {
-  const one = <T,>(c: { offsets: Int32Array; values: T }) => ({ offsets: c.offsets.subarray(j, j + 2), values: c.values });
-  return { kind: "shapes", n: 1, ids: t.ids.subarray(j, j + 1), groups: t.groups.subarray(j, j + 1),
-           coords: one(t.coords), holes: one(t.holes), tris: one(t.tris) };
+/** Does the tile have one of these objects? */
+function has(t: Tile, ids: ReadonlySet<number>): boolean {
+  for (let j = 0; j < t.n; j++) if (ids.has(t.idn[j])) return true;
+  return false;
 }
 
-/** Bounding boxes of a shape tile's polygons (exterior rings). */
-function boxes(t: ShapeTile) {
+/** Polygons of a tile with a bounding box under a cutoff (all of them have been built once). */
+function under(t: Tile, cutoff: number): number {
+  let n = 0;
+  if (t.kind === "shapes") for (const a of t.box!.area) if (a < cutoff) n++;
+  return n;
+}
+
+const NO_TILE: CentreTile = { kind: "centres", n: 0, idn: new Float64Array(0), groups: new Uint16Array(0),
+                              x: new Float32Array(0), y: new Float32Array(0) };
+
+/** Bounding boxes of a shape tile's polygons (exterior rings). The server gives a tile
+ * the polygons whose stored box meets its square; one inside by a margin (more than
+ * the rounding of either box) is in no other tile. */
+function boxes(t: ShapeTile, square: Square | null) {
   if (t.box) return t.box;
   const area = new Float64Array(t.n), cx = new Float32Array(t.n), cy = new Float32Array(t.n);
-  const v = t.coords.values;
+  const crosses = new Uint8Array(t.n), v = t.coords.values;
   for (let j = 0; j < t.n; j++) {
     const c0 = t.coords.offsets[j], h = t.holes.offsets[j];
     const c1 = t.holes.offsets[j + 1] > h ? c0 + 2 * t.holes.values[h] : t.coords.offsets[j + 1];
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (let i = c0; i < c1; i += 2) {
-      x0 = Math.min(x0, v[i]); x1 = Math.max(x1, v[i]);
-      y0 = Math.min(y0, v[i + 1]); y1 = Math.max(y1, v[i + 1]);
+      const x = v[i], y = v[i + 1];
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
     }
     area[j] = (x1 - x0) * (y1 - y0);
     cx[j] = (x0 + x1) / 2; cy[j] = (y0 + y1) / 2;
+    if (square && !(x0 > square[0] + MARGIN && y0 > square[1] + MARGIN && x1 < square[2] - MARGIN && y1 < square[3] - MARGIN))
+      crosses[j] = 1;
   }
-  return (t.box = { area, cx, cy });
+  return (t.box = { area, cx, cy, crosses });
 }
 
 /** Up to this shown level every polygon is a shape: dots there hid the contours next to them. */
@@ -197,23 +255,36 @@ export function shapeCutoff(minShapePx: number, level: number): number {
 export class PolygonSource implements AnnSource {
   onChange?: () => void;
   /** for measurements */
-  stats = { tiles: 0, polygons: 0, shapes: 0, centres: 0, rebuildMs: 0, rebuilds: 0, pending: 0 };
+  stats = { tiles: 0, polygons: 0, shapes: 0, centres: 0, blocks: 0, rebuildMs: 0, rebuilds: 0, pending: 0 };
   private entries = new Map<string, TileEntry>();
   /** large polygons by object id, kept while a cached tile lists them */
   private large = new Map<number, LargeEntry>();
   private needed: string[] = [];
   private neededKey = "";
+  /** tile columns and rows in view, on the grid of `needed` */
+  private inView: Square = [0, 0, 0, 0];
+  private side = 1;
   /** current bbox-area cutoff, level-0 px^2 */
   private cutoff = 0;
   private clock = 0;
   private destroyed = false;
   private scheduled = false;
-  private shapes: GroupShapes[] = [];
-  private centres: PointBuffers | null = null;
+  /** what is drawn: the blocks of tiles (by tile key) and of large polygons (by batch), and the shared one */
+  private blocks = new Map<string, Block>();
+  private shared: Block | null = null;
+  private blockNumber = 0;
+  private batchNumber = 0;
+  private calls = 0;
+  /** blocks built in the current update */
+  private built = 0;
   private drawn = false;
+  /** something arrived or changed since the blocks were last brought up to date */
+  private dirty = false;
   /** objects drawn by the edit overlay instead */
   private hidden: ReadonlySet<number> = new Set();
   private hiddenVersion = 0;
+  /** tiles and batches with an object that was hidden or shown again: the version of that change */
+  private unhide = new Map<string, number>();
 
   constructor(readonly info: LayerInfo, private requests: RequestQueue = annotationQueue) {
     requests.add(this);
@@ -221,9 +292,30 @@ export class PolygonSource implements AnnSource {
 
   setHidden(ids: ReadonlySet<number>, version: number) {
     if (version === this.hiddenVersion) return;
+    const changed = new Set<number>();
+    for (const id of ids) if (!this.hidden.has(id)) changed.add(id);
+    for (const id of this.hidden) if (!ids.has(id)) changed.add(id);
     this.hidden = ids;
     this.hiddenVersion = version;
+    if (!changed.size) return;
+    // the blocks with one of these objects are built again, together (the editor's overlay draws it now, or no longer)
+    for (const e of this.entries.values()) if (e.tile && has(e.tile, changed)) this.unhide.set(e.key, version);
+    for (const e of this.large.values()) if (e.batch && changed.has(e.id)) this.unhide.set(e.batch.key, version);
     if (this.drawn) this.schedule();
+  }
+
+  /** Every polygon group drawn, block by block (for tests and measurements). */
+  get shapes(): GroupShapes[] {
+    return [...this.drawnBlocks()].flatMap((b) => b.shapes);
+  }
+
+  /** The centres drawn, block by block (for tests and measurements). */
+  get centres(): PointBuffers[] {
+    return [...this.drawnBlocks()].flatMap((b) => b.centres ?? []);
+  }
+
+  private drawnBlocks(): Block[] {
+    return [...this.blocks.values(), ...(this.shared ? [this.shared] : [])];
   }
 
   get layerId() {
@@ -238,10 +330,15 @@ export class PolygonSource implements AnnSource {
     const grid = split ? Math.min(level, image.levels.length - 1) : pml;
     const side = TILE * 2 ** grid, s = 2 ** view.zoom;
     const cols = Math.ceil(image.width / side), rows = Math.ceil(image.height / side);
-    const c0 = Math.max(0, Math.floor((view.x - view.width / 2 / s) / side) - 1);
-    const c1 = Math.min(cols - 1, Math.floor((view.x + view.width / 2 / s) / side) + 1);
-    const r0 = Math.max(0, Math.floor((view.y - view.height / 2 / s) / side) - 1);
-    const r1 = Math.min(rows - 1, Math.floor((view.y + view.height / 2 / s) / side) + 1);
+    const w = view.width / 2 / s, h = view.height / 2 / s;
+    const seen = [view.x - w, view.y - h, view.x + w, view.y + h].map((v) => Math.floor(v / side)) as Square;
+    const c0 = Math.max(0, seen[0] - 1), c1 = Math.min(cols - 1, seen[2] + 1);
+    const r0 = Math.max(0, seen[1] - 1), r1 = Math.min(rows - 1, seen[3] + 1);
+    if (side !== this.side || seen.some((v, i) => v !== this.inView[i])) {
+      this.inView = seen;
+      this.side = side;
+      this.onChange?.();
+    }
     const key = `${grid}/${c0}-${c1}/${r0}-${r1}/${cutoff}`;
     if (key === this.neededKey) return;
     this.neededKey = key;
@@ -256,7 +353,11 @@ export class PolygonSource implements AnnSource {
     const t = ++this.clock, keep = new Set(this.needed);
     for (const k of this.needed) {
       const e = this.entries.get(k);
-      if (!e) this.entries.set(k, { key: k, state: "queued", used: t, large: [], tries: 0 });
+      if (!e) {
+        const [, c, r] = k.split("?")[0].split("/").map(Number);
+        this.entries.set(k, { key: k, state: "queued", used: t, large: [], tries: 0,
+                              square: [c * side, r * side, (c + 1) * side, (r + 1) * side] });
+      }
       else {
         // given up on earlier, back in view: try again
         if (e.state === "error" && e.used < t - 1) this.retry(e);
@@ -299,7 +400,9 @@ export class PolygonSource implements AnnSource {
         this.requeue(e);
       } else if (e.state === "error" && e.tries >= MAX_TRIES && need.has(e)) this.retry(e);
     const listed = new Set([...this.entries.values()].flatMap((e) => e.large));
-    for (const id of this.large.keys()) if (!listed.has(id)) this.large.delete(id);
+    // polygons that came together stay until none is listed: each is in one batch at a time
+    const kept = new Set([...listed].map((id) => this.large.get(id)?.batch).filter(Boolean));
+    for (const e of this.large.values()) if (!listed.has(e.id) && !kept.has(e.batch)) this.large.delete(e.id);
   }
 
   private requeue(e: Entry) {
@@ -338,9 +441,9 @@ export class PolygonSource implements AnnSource {
     }
     if (!batch.length) return null;
     return this.fetch(batch, `polygons?ids=${batch.map((e) => e.id).join(",")}`, (r) => {
-      const t = r?.tile.kind === "shapes" ? r.tile : null;
-      const at = new Map(Array.from({ length: t?.n ?? 0 }, (_, j) => [Number(t!.ids[j]), j]));
-      for (const e of batch) e.tile = at.has(e.id) ? row(t!, at.get(e.id)!) : NO_TILE;
+      if (r?.tile.kind !== "shapes") return;
+      const b: LargeBatch = { key: `large/${++this.batchNumber}`, tile: r.tile };
+      for (const e of batch) e.batch = b;
     });
   }
 
@@ -383,84 +486,147 @@ export class PolygonSource implements AnnSource {
 
   private count() {
     const open = (e?: Entry) => e?.state === "queued" || e?.state === "loading" || (e?.state === "error" && e.tries < MAX_TRIES);
-    this.stats.pending = this.needed.filter((k) => open(this.entries.get(k))).length + this.neededLarge().filter(open).length;
+    this.stats.pending = this.needed.filter((k) => open(this.entries.get(k))).length + this.neededLarge().filter(open).length
+      + (this.dirty ? 1 : 0);
   }
 
-  /** Rebuild at most once per frame, however many tiles arrive. */
+  /** Bring the blocks up to date, at most once per frame, however many tiles arrive. */
   private schedule() {
+    this.dirty = true;
     if (this.scheduled) return;
     this.scheduled = true;
     requestAnimationFrame(() => {
       this.scheduled = false;
-      this.rebuild();
+      if (!this.destroyed) this.update();
     });
   }
 
-  private rebuild() {
-    const tiles = this.needed.map((k) => this.entries.get(k)?.tile).filter((t): t is Tile => !!t);
+  private update() {
+    const tiles = this.needed.map((k) => this.entries.get(k)).filter((e): e is TileEntry => !!e?.tile);
     // nothing of the new set yet: keep drawing the old one
-    if (!tiles.length && this.drawn) return;
+    if (!tiles.length && this.drawn) {
+      this.dirty = false;
+      return this.count();
+    }
     const t0 = performance.now();
-    const shapeTiles = [...tiles, ...this.neededLarge().map((e) => e.tile)].filter((t): t is ShapeTile => t?.kind === "shapes");
-    const small: CentreTile[] = [];
-    this.shapes = this.mergeShapes(shapeTiles, this.cutoff, small);
-    this.centres = this.mergeCentres([...tiles.filter((t): t is CentreTile => t.kind === "centres"), ...small]);
-    this.stats.shapes = this.shapes.reduce((a, g) => a + g.count, 0);
-    this.stats.centres = this.centres.count;
-    this.stats.polygons = this.stats.shapes + this.stats.centres;
+    const stampOf = (key: string) => `${this.cutoff}/${this.unhide.get(key) ?? 0}`;
+    const next = new Map<string, Block>(), shared: TileEntry[] = [];
+    let late = false;
+    /** the block of a tile or batch, up to date, or as it was (or none) when this frame's time is up */
+    const block = (key: string, tile: Tile, make: () => Block) => {
+      const old = this.blocks.get(key), stamp = stampOf(key);
+      // an object now drawn by the editor must leave at once
+      const urgent = old && old.stamp.split("/")[1] !== stamp.split("/")[1];
+      // another cutoff that moves none of its polygons between shapes and centres
+      if (old && !urgent && old.stamp !== stamp && under(tile, this.cutoff) === under(tile, +old.stamp.split("/")[0])) old.stamp = stamp;
+      if (old?.stamp === stamp) return void next.set(key, old);
+      if (!urgent && this.built >= BLOCKS_PER_FRAME) {
+        late = true;
+        if (old) next.set(key, old);
+        return;
+      }
+      this.built++;
+      const b = make();
+      b.stamp = stamp;
+      next.set(key, b);
+    };
+    this.built = 0;
+    for (const e of tiles) {
+      const t = e.tile!;
+      e.light ??= (t.kind === "shapes" ? t.coords.offsets[t.n] / 2 : t.n) < LIGHT_TILE;
+      if (e.light) shared.push(e);
+      else {
+        block(e.key, t, () => t.kind === "centres" ? this.build([], [t], e.square) : this.build(this.rows(t, e.square, false), [], e.square));
+        // what crosses the tile's border goes with the tile
+        if (next.has(e.key) && t.kind === "shapes") shared.push(e);
+      }
+    }
+    const batches = new Set(this.neededLarge().map((e) => e.batch).filter((b): b is LargeBatch => !!b));
+    for (const b of batches) block(b.key, b.tile, () => this.build(this.rows(b.tile, null, false), []));
+    const stamp = [this.cutoff, ...shared.map((e) => `${e.key}/${this.unhide.get(e.key) ?? 0}`)].join(" ");
+    if (this.shared?.stamp !== stamp) {
+      const seen = new Set<number>(), rows: Row[] = [], centres: CentreTile[] = [];
+      for (const e of shared) {
+        if (e.tile!.kind === "centres") centres.push(e.tile as CentreTile);
+        else for (const r of this.rows(e.tile as ShapeTile, e.square, true, e.light)) {
+          const id = r[0].idn[r[1]];
+          if (!seen.has(id)) rows.push(r);
+          seen.add(id);
+        }
+      }
+      this.shared = this.build(rows, centres);
+      this.shared.stamp = stamp;
+    }
+    this.blocks = next;
     this.drawn = true;
+    this.dirty = late;
+    if (late) this.schedule();
+    const all = this.drawnBlocks();
+    this.stats.shapes = all.reduce((a, b) => a + b.shapes.reduce((n, g) => n + g.count, 0), 0);
+    this.stats.centres = all.reduce((a, b) => a + (b.centres?.count ?? 0), 0);
+    this.stats.polygons = this.stats.shapes + this.stats.centres;
     this.stats.tiles = tiles.length;
+    this.stats.blocks = all.length;
     this.stats.rebuildMs = performance.now() - t0;
     this.stats.rebuilds++;
     this.count();
     this.onChange?.();
   }
 
-  private mergeCentres(tiles: CentreTile[]): PointBuffers {
-    const hidden = this.hidden;
-    let n = tiles.reduce((a, t) => a + t.n, 0);
-    if (hidden.size) for (const t of tiles) for (let j = 0; j < t.n; j++) if (hidden.has(Number(t.ids[j]))) n--;
-    const pos = new Float32Array(2 * n), groups = new Uint32Array(n), ids = new Float64Array(n);
+  /** A tile's polygons that are not hidden: those only it has (`shared` false), those that
+   * may be in other tiles too (`shared` true), or `all`. */
+  private rows(t: ShapeTile, square: Square | null, shared: boolean, all = false): Row[] {
+    const { crosses } = boxes(t, square), out: Row[] = [], hidden = this.hidden;
+    for (let j = 0; j < t.n; j++)
+      if ((all || !!crosses[j] === shared) && !(hidden.size && hidden.has(t.idn[j]))) out.push([t, j]);
+    return out;
+  }
+
+  /** Buffers for polygons, those under the cutoff as centres, and for the tiles of centres. */
+  private build(rows: Row[], tiles: CentreTile[], square: Square | null = null): Block {
+    const small: Row[] = [], n = ++this.blockNumber;
+    const shapes = this.mergeShapes(rows, small);
+    return { n, stamp: "", square, shapes, centres: this.mergeCentres(tiles, small, n) };
+  }
+
+  private mergeCentres(tiles: CentreTile[], small: Row[], block: number): PointBuffers | null {
+    const hidden = this.hidden, most = tiles.reduce((a, t) => a + t.n, small.length);
+    if (!most) return null;
+    let pos = new Float32Array(2 * most), groups = new Uint32Array(most), ids = new Float64Array(most);
     let i = 0;
     for (const t of tiles)
       for (let j = 0; j < t.n; j++) {
-        if (hidden.size && hidden.has(Number(t.ids[j]))) continue;
+        if (hidden.size && hidden.has(t.idn[j])) continue;
         pos[2 * i] = t.x[j]; pos[2 * i + 1] = t.y[j];
         groups[i] = t.groups[j];
-        ids[i] = Number(t.ids[j]);
-        i++;
+        ids[i++] = t.idn[j];
       }
-    return new PointBuffers(this.info, `centres-${this.info.id}`, "polygon", pos, groups, ids);
+    for (const [t, j] of small) {
+      pos[2 * i] = t.box!.cx[j]; pos[2 * i + 1] = t.box!.cy[j];
+      groups[i] = t.groups[j];
+      ids[i++] = t.idn[j];
+    }
+    if (i < most) [pos, groups, ids] = [pos.slice(0, 2 * i), groups.slice(0, i), ids.slice(0, i)];
+    return new PointBuffers(this.info, `centres-${this.info.id}-${block}`, "polygon", pos, groups, ids);
   }
 
-  /** Polygons of the tiles, each once; those with a bounding box under `cutoff` go to `small` as centres. */
-  private mergeShapes(tiles: ShapeTile[], cutoff: number, small: CentreTile[]): GroupShapes[] {
+  /** Polygons by group; those with a bounding box under the cutoff go to `small`. */
+  private mergeShapes(rows: Row[], small: Row[]): GroupShapes[] {
     const k = this.info.groups.length;
-    const seen = new Set<number>();
-    const picks: [ShapeTile, number][][] = Array.from({ length: k }, () => []);
+    const picks: Row[][] = Array.from({ length: k }, () => []);
     const nPoly = new Array(k).fill(0), nVert = new Array(k).fill(0), nIdx = new Array(k).fill(0), nRing = new Array(k).fill(0);
-    const sIds: bigint[] = [], sGroups: number[] = [], sx: number[] = [], sy: number[] = [];
-    for (const t of tiles) {
-      const box = boxes(t);
-      for (let j = 0; j < t.n; j++) {
-        const id = Number(t.ids[j]);
-        if (seen.has(id) || this.hidden.has(id)) continue;
-        seen.add(id);
-        const g = t.groups[j];
-        if (box.area[j] < cutoff) {
-          sIds.push(t.ids[j]); sGroups.push(g); sx.push(box.cx[j]); sy.push(box.cy[j]);
-          continue;
-        }
-        picks[g].push([t, j]);
-        nPoly[g]++;
-        nVert[g] += (t.coords.offsets[j + 1] - t.coords.offsets[j]) / 2;
-        nIdx[g] += t.tris.offsets[j + 1] - t.tris.offsets[j];
-        nRing[g] += 1 + t.holes.offsets[j + 1] - t.holes.offsets[j];
+    for (const row of rows) {
+      const [t, j] = row, g = t.groups[j];
+      if (t.box!.area[j] < this.cutoff) {
+        small.push(row);
+        continue;
       }
+      picks[g].push(row);
+      nPoly[g]++;
+      nVert[g] += (t.coords.offsets[j + 1] - t.coords.offsets[j]) / 2;
+      nIdx[g] += t.tris.offsets[j + 1] - t.tris.offsets[j];
+      nRing[g] += 1 + t.holes.offsets[j + 1] - t.holes.offsets[j];
     }
-    if (sIds.length)
-      small.push({ kind: "centres", n: sIds.length, ids: BigInt64Array.from(sIds), groups: Uint16Array.from(sGroups),
-                   x: Float32Array.from(sx), y: Float32Array.from(sy) });
     const out: GroupShapes[] = [];
     for (let g = 0; g < k; g++) {
       if (!nPoly[g]) continue;
@@ -474,7 +640,7 @@ export class PolygonSource implements AnnSource {
         const c0 = t.coords.offsets[j], c1 = t.coords.offsets[j + 1], nv = (c1 - c0) / 2;
         positions.set(t.coords.values.subarray(c0, c1), 2 * v);
         starts[p] = v;
-        objectIds[p] = Number(t.ids[j]);
+        objectIds[p] = t.idn[j];
         for (let q = t.tris.offsets[j]; q < t.tris.offsets[j + 1]; q++) indices[ix++] = v + t.tris.values[q];
         polygonRings[p] = ring;
         ringStarts[ring] = v;
@@ -494,68 +660,86 @@ export class PolygonSource implements AnnSource {
     return out;
   }
 
-  private fillId(g: number) {
-    return `poly-${this.info.id}-${g}`;
-  }
-
-  private outlineId(g: number) {
-    return `poly-${this.info.id}-${g}-outline`;
+  private deckId(b: Block, g: number) {
+    return `poly-${this.info.id}-${b.n}-${g}`;
   }
 
   layers(ctx: DrawContext): Layer[] {
-    const { style, mpp, band } = ctx;
+    const { style, mpp, band } = ctx, call = ++this.calls;
     if (!style.visible) return [];
-    const hidden = new Set(style.hidden), out: Layer[] = [];
-    for (const s of this.shapes) {
-      if (hidden.has(s.group)) continue;
-      const c = rgb(groupColor(style, s.group));
-      if (style.fillOpacity > 0)
-        out.push(new SolidPolygonLayer({
-          id: this.fillId(s.group),
-          data: (s.fillData ??= { length: s.count, startIndices: s.starts.subarray(0, s.count),
-                                  attributes: { getPolygon: { value: s.positions, size: 2 }, indices: s.indices } }) as never,
-          _normalize: false,
-          positionFormat: "XY",
-          getFillColor: [...c, Math.round(255 * style.fillOpacity)],
-          opacity: style.opacity,
-          pickable: true,
-          autoHighlight: true,
-          highlightColor: [255, 255, 255, 90],
-        }));
-      if (style.outline)
-        out.push(new PathLayer({
-          id: this.outlineId(s.group),
-          data: pathData(s.outline ??= closedRings(s.rings)) as never,
-          _pathType: "open",
-          capRounded: true,
-          positionFormat: "XY",
-          getColor: [...c, 255],
-          opacity: style.opacity,
-          widthUnits: "common",
-          getWidth: style.widths[band] / mpp,
-          widthMinPixels: 1,
-          pickable: true,
-          autoHighlight: style.fillOpacity === 0,
-          highlightColor: [255, 255, 255, 160],
-        }));
+    const hidden = new Set(style.hidden), blocks = this.drawnBlocks(), all = `${mpp}/${band}/${ctx.epoch}`;
+    for (const b of blocks) {
+      const key = `${all}/${this.isInView(b)}`;
+      // deck cannot take back a layer it has dropped: reuse only what the last call returned
+      if (b.deck?.style === style && b.deck.key === key && b.deck.call === call - 1) {
+        b.deck.call = call;
+        continue;
+      }
+      const groups = new Map(b.shapes.filter((s) => !hidden.has(s.group)).map((s) => [s.group, this.shapeLayers(b, s, ctx)]));
+      b.deck = { style, key, call, groups, centres: b.centres?.count ? [b.centres.layer(ctx, this.isInView(b))] : [] };
     }
-    if (this.centres?.count) out.push(this.centres.layer(ctx));
+    return [...this.info.groups.flatMap((g) => blocks.flatMap((b) => b.deck!.groups.get(g.index) ?? [])),
+            ...blocks.flatMap((b) => b.deck!.centres)];
+  }
+
+  private isInView(b: Block): boolean {
+    if (!b.square) return true;
+    // the block may be of another grid than `inView` for a moment after a zoom step: compare in its own tiles
+    const [x0, y0, x1, y1] = b.square, side = this.side, v = this.inView;
+    return x1 > v[0] * side && y1 > v[1] * side && x0 < (v[2] + 1) * side && y0 < (v[3] + 1) * side;
+  }
+
+  private shapeLayers(b: Block, s: GroupShapes, { style, mpp, band }: DrawContext): Layer[] {
+    const c = rgb(groupColor(style, s.group)), id = this.deckId(b, s.group), out: Layer[] = [];
+    if (style.fillOpacity > 0)
+      out.push(new SolidPolygonLayer({
+        id,
+        visible: this.isInView(b),
+        data: (s.fillData ??= { length: s.count, startIndices: s.starts.subarray(0, s.count),
+                                attributes: { getPolygon: { value: s.positions, size: 2 }, indices: s.indices } }) as never,
+        _normalize: false,
+        positionFormat: "XY",
+        getFillColor: [...c, Math.round(255 * style.fillOpacity)],
+        opacity: style.opacity,
+        pickable: true,
+        autoHighlight: true,
+        highlightColor: [255, 255, 255, 90],
+      }));
+    if (style.outline)
+      out.push(new PathLayer({
+        id: `${id}-outline`,
+        visible: this.isInView(b),
+        data: pathData(s.outline ??= closedRings(s.rings)) as never,
+        _pathType: "open",
+        capRounded: true,
+        positionFormat: "XY",
+        getColor: [...c, 255],
+        opacity: style.opacity,
+        widthUnits: "common",
+        getWidth: style.widths[band] / mpp,
+        widthMinPixels: 1,
+        pickable: true,
+        autoHighlight: style.fillOpacity === 0,
+        highlightColor: [255, 255, 255, 160],
+      }));
     return out;
   }
 
   pick(deckLayerId: string, index: number): ObjectPick | null {
-    if (this.centres?.owns(deckLayerId)) return this.centres.pick(index);
-    for (const s of this.shapes) {
-      let p = -1;
-      if (deckLayerId === this.fillId(s.group)) p = index;
-      else if (deckLayerId === this.outlineId(s.group)) p = s.ringPolygon[index] ?? -1;
-      if (p < 0 || p >= s.count) continue;
-      const paths: Float32Array[] = [];
-      for (let r = s.polygonRings[p]; r < s.polygonRings[p + 1]; r++)
-        paths.push(s.positions.slice(2 * s.rings.starts[r], 2 * s.rings.starts[r + 1]));
-      const [x, y] = bboxCentre(paths[0]);
-      return { layerId: this.info.id, objectId: s.objectIds[p], group: s.group, kind: "polygon", x, y,
-               shape: { paths, closed: true } };
+    for (const b of this.drawnBlocks()) {
+      if (b.centres?.owns(deckLayerId)) return b.centres.pick(index);
+      if (!deckLayerId.startsWith(`poly-${this.info.id}-${b.n}-`)) continue;
+      for (const s of b.shapes) {
+        const id = this.deckId(b, s.group);
+        const p = deckLayerId === id ? index : deckLayerId === `${id}-outline` ? s.ringPolygon[index] ?? -1 : -1;
+        if (p < 0 || p >= s.count) continue;
+        const paths: Float32Array[] = [];
+        for (let r = s.polygonRings[p]; r < s.polygonRings[p + 1]; r++)
+          paths.push(s.positions.slice(2 * s.rings.starts[r], 2 * s.rings.starts[r + 1]));
+        const [x, y] = bboxCentre(paths[0]);
+        return { layerId: this.info.id, objectId: s.objectIds[p], group: s.group, kind: "polygon", x, y,
+                 shape: { paths, closed: true } };
+      }
     }
     return null;
   }

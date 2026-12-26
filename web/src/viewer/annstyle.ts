@@ -124,6 +124,8 @@ export interface DrawContext {
   mpp: number;
   band: BandId;
   zoom: number;
+  /** changes when the viewer changes how it uses the layers it gets: make new ones, not those of the last call */
+  epoch: number;
 }
 
 /** What the viewer draws: one annotation layer's objects of one kind. */
