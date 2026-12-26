@@ -109,6 +109,7 @@ below); the COMPASS files are never written.
 | `--web DIR` | a built client to serve at `/` instead of the bundled one (from a checkout: `web/dist`). |
 | `--no-web` | serve the API only. |
 | `--open` | open the viewer in the default browser once the server is up (`$BROWSER` chooses it). |
+| `--annotation-processes N` | processes that query and encode annotations, so that they do not slow down image tiles; default 3 (about 100 MB of memory each on a slide with 2.7 million polygons). 0: in the server's own threads. |
 | `--tile-threads N` | threads that read and encode tiles; default one per available CPU. |
 | `--reader {auto,zarr}` | `auto` (default) uses the fast direct shard reader where possible; `zarr` forces zarr-python. |
 
@@ -326,7 +327,7 @@ layers:
 - Lines: polygon outline and polyline width.
 - Shapes (polygons): the smallest on-screen size, in screen pixels, at
   which a polygon is drawn as a shape (default 8 px, range 2–64); smaller
-  ones are drawn as dots (below).
+  ones are drawn as dots. It applies from pyramid level 2 outward (below).
 - Outline and Fill (polygons): outlines on or off, and the fill opacity
   (0: outlines only; default 30 %).
 - Opacity: the whole layer.
@@ -360,8 +361,9 @@ under about 15 µm across on a 0.47 µm/px slide is a dot from level 2, that
 is from about 1.9 µm per screen pixel). The size is judged at the start of each pyramid level, so polygons
 switch when you zoom across a level, not continuously. Polygons are
 fetched by area as you pan and zoom, so a layer of a million cells opens
-at once; the first fully zoomed-out view of a large layer can take a few
-seconds (one million cells: about 4 s). From level 3 inward a change of
+at once; the first fully zoomed-out view of a large slide can take several
+seconds (2.7 million nuclei and large tissue regions: about 11 s). The
+image stays responsive meanwhile. From level 3 inward a change of
 Shapes applies at once; zoomed out further it refetches the tiles in view.
 
 Point and polyline layers load when a slide opens (all at once, a spinner

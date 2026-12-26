@@ -2,7 +2,7 @@
 
 CompassStudio is a browser-based viewer and editor for COMPASS-format slides and annotations.
 
-Status: spikes S1 to S6 done, contract v1 frozen and milestones 3 to 9 done (2026-11-17). First entry 2026-11-12. Name chosen 2026-11-12. License: MIT (2026-11-17). Several details are open (see section 8).
+Status: spikes S1 to S6 done, contract v1 frozen and milestones 3 to 9 done (2026-11-17); faster annotations, stage 1 (2026-12-26, D6). First entry 2026-11-12. Name chosen 2026-11-12. License: MIT (2026-11-17). Several details are open (see section 8).
 
 This document records what was decided, why, and which alternatives were
 rejected, so that settled questions are not reopened without new evidence.
@@ -120,6 +120,12 @@ later because the client depends only on the contract (D2).
   `Image.display` (`rgb` or `channels`), `Image.channel_defaults`; their
   tiles are `bin` planes of one channel (`?channel=`); `GET
   /images/{id}/histogram`; capability `channels`.
+  1.8.0 (2026-12-26, additive): polygon tiles take `max_vertices`, which
+  leaves larger polygons out and lists them in the metadata key `omitted`
+  (`polygon-tile` v2, since a new key is a new schema version); `GET
+  /layers/{id}/polygons?ids=` returns polygons by id (`polygon-set` v1);
+  capability `tiles.max_vertices`. Requests without it still get complete
+  `polygon-tile` v1 payloads.
 
 ### D3. Image store access
 COMPASS images are Zarr v3 directory stores (`.zarr` folders), one array per
@@ -327,6 +333,82 @@ the owner in normal use. Details: `docs/spikes/S2.md` (milestone 3).
   for binary data, so the last edge was missing (fixed 2026-11-17): the
   client draws outlines from a copy of the rings with the first vertex
   repeated.
+- Contours only at levels 0 and 1 (2026-12-26, chosen by the owner;
+  revises the per-polygon rule of 2026-11-16): at pyramid levels 0 and 1
+  every polygon is drawn as a shape; the size rule applies from level 2
+  outward, unchanged (`CONTOUR_MAX_LEVEL` in `web/src/viewer/polygons.ts`).
+  Evidence, on a real slide with 2.65M nuclei: the 8 px default made
+  12.7 % of the nuclei dots at level 0, 78.5 % at level 1 and 99.9 % at
+  level 2, and the 20 µm dots of the high-magnification band covered the
+  contours of neighbouring nuclei. Crossing between levels 1 and 2 splits
+  the loaded tiles again, without a refetch. Cost at level 1 in a dense
+  area (360k polygons loaded, 23k contours in view): 2.0 s instead of
+  1.3 s until complete after a zoom step, longest frame pause 240 to
+  290 ms instead of 110 to 140 ms, and panning at frame p50 21 ms, p95
+  102 to 109 ms, maximum about 200 ms (one run without the rule: 17, 61
+  and 115 ms). The pauses are the merged buffers (section 8).
+- Faster annotations, stage 1 (2026-12-26, chosen by the owner after a
+  real store loaded slowly and held up the image; a coarse zoomed-out
+  overview is stage 2). Four causes, four changes:
+  1. *R-tree first.* COMPASS stores carry no `ANALYZE` statistics, and
+     without them SQLite walked every polygon of the layer for each tile
+     (1.6 s even for an empty one). The queries now fix the join order
+     (`CROSS JOIN`), with a test on the query plan and on equal results.
+     It was not seen before because the synthetic generator runs
+     `ANALYZE`; tests of query speed must use a store without it.
+  2. *Large polygons once.* A tissue outline with very many vertices was
+     decoded, triangulated and sent again in every tile it touches (22 MB
+     and 6.8 s for one tile). The viewer now asks for tiles with
+     `max_vertices=1000`; larger polygons are only listed there and are
+     fetched once by id (contract 1.8.0, D2). The server keeps encoded
+     large polygons in a 256 MB cache, each computed once even when
+     asked for concurrently. Rejected: simplified outlines per level (a
+     second geometry to keep consistent with editing and picking), and
+     clipping at tile borders (seams in outlines, no whole rings for
+     selection).
+  3. *Separate processes.* Decoding holds the GIL, so annotation work
+     delayed image tiles however many threads there were. It runs in 3
+     spawned processes (`--annotation-processes`, 0 for threads), which
+     open the stores read-only, follow the sidecar's revisions, end with
+     the server, and are replaced once if one dies. A request the client
+     has abandoned is dropped while it waits. Memory: about 63 MB private
+     each when idle, 90 to 145 MB after use.
+  4. *A shared request limit.* Browsers open 6 HTTP/1.1 connections per
+     host, one is held by the event stream, and annotation requests could
+     take all the others. All annotation tile requests share a limit of
+     2, requests out of view are aborted, and failures are tried at
+     most 4 times (`web/src/viewer/annqueue.ts`). A limit of 3 was
+     measured and rejected: annotations 0.1 to 0.6 s sooner, but image
+     tile p95 0.8 to 1.2 s instead of 0.23 to 0.27 s after the step to
+     zoom -1.5.
+
+  Measured 2026-12-26 on a laptop with integrated graphics (Ryzen 7 PRO
+  7840U, Radeon 780M), a real slide of 53k x 111k px with 2.65M nuclei
+  and 6k large regions, dense area, headless Chromium 1400 x 900, 3 runs
+  each (ranges), before and after:
+
+  | | before | after |
+  |---|---|---|
+  | level-3 tile, densest: nuclei | 1.8 s | 0.32 s |
+  | level-3 tile, densest: regions | 6.8 s, 21.9 MB | 0.07 s, under 0.1 MB (outlines apart) |
+  | level-3 tile, empty | 1.5 to 1.6 s | 2 to 3 ms |
+  | opening at 1:1 until complete | 47 to 54 s | 5.9 to 6.0 s |
+  | opening at zoom -3.5 until complete | 148 to 164 s | 8.7 to 8.8 s |
+  | whole slide until complete | 23 to 24 s | 11.4 to 11.5 s |
+  | image tile p95 after a step to -0.5 | 31 to 34 ms | 28 to 34 ms |
+  | image tile p95 after a step to -1.5 | 41 to 47 s | 0.23 to 0.27 s |
+  | image tile p95 after a step to -2.5 | 3.7 to 4.4 s | 0.23 to 0.37 s |
+  | image tile p95 after a step to -3.5 | 34 to 38 s | 0.17 to 0.27 s |
+  | private memory of the server after use | 490 to 570 MB | 210 to 220 MB + 3 x 90 to 145 MB |
+
+  Of the four, the R-tree order alone (one run) brought opening at 1:1 to
+  34 s and left image tiles waiting (p95 33 s at -1.5); with the
+  processes and the outline cache but the old client, 5.4 s and 0.73 s;
+  the client's limit and large-polygon requests do the rest. One run each
+  in Firefox agrees: opening at 1:1 54 s before and 6.2 s after, image
+  tile p95 after the steps up to 39 s before and at most 0.42 s after.
+  Not measured: other machines, a second real store, a cold disk cache,
+  and editing on the real store.
 - Working layer (2026-11-17, chosen by the owner, because a layer such
   as tissue can cover another, such as morphology, and block selecting
   it): one locked annotation layer per slide, set by a lock on its card
@@ -592,7 +674,10 @@ baseline (D5).
   for now: browsers only use it over TLS, which on 127.0.0.1 means
   self-signed certificates or a locally installed CA.
 - Zoomed-out level of detail (D6): polygons switch to centroids by
-  on-screen size (2026-11-16); the density raster is open.
+  on-screen size (2026-11-16, from level 2 outward since 2026-12-26). A
+  whole-slide view still loads every centre: 2.65M nuclei, 48 MB, 3.5 to
+  4.6 s with two requests at a time; the 110 large outlines there take
+  another 5.9 s the first time. A precomputed coarse overview is stage 2.
 - Layer object counts (`Layer.counts`) are computed with a full join on
   first use: 3.3 s for the 6M-object synthetic store (4.6 s for the first
   layer listing in milestone 5, which delays the first open of a slide).
@@ -602,4 +687,9 @@ baseline (D5).
   layer takes 3.8 s (1M cells); a cached or precomputed coarse level, or
   the density raster, would remove it. Merging tiles re-uploads the whole
   visible set on each change (frame p99 49 ms at level 3 in a dense area);
-  incremental buffers would smooth it if real stores show it.
+  incremental buffers would smooth it if real stores show it. They do
+  (2026-12-26): with 360k to 600k polygons loaded a rebuild takes 110 to
+  155 ms and is the longest frame pause while tiles arrive (150 to
+  290 ms). Buffers per tile are the likely fix.
+- On Ctrl+C the server finishes the requests it is working on (4 to 5 s with
+  a slow whole-slide request, 0.3 s when idle).
