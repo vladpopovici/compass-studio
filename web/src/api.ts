@@ -11,8 +11,8 @@ export type LayerInfo = Schemas["Layer"];
 const token = new URLSearchParams(location.hash.slice(1)).get("token") ?? "";
 export const authHeaders = { Authorization: `Bearer ${token}` };
 
-export async function getJSON<T>(path: string): Promise<T> {
-  const r = await fetch(`api/v1/${path}`, { headers: authHeaders });
+export async function getJSON<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const r = await fetch(`api/v1/${path}`, { headers: authHeaders, signal });
   if (!r.ok) throw new Error(`${path}: ${r.status}`);
   return r.json() as Promise<T>;
 }

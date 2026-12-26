@@ -9,7 +9,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { DEFAULT_STYLE, type LabelStyle } from "@/viewer/labels";
 import { ASSUMED_MPP, bandAt, DEFAULT_ANN_STYLE, type ObjectPick } from "@/viewer/annstyle";
-import { DRAW_TOOLS, editorLayer, type Tool } from "@/viewer/edits";
+import { DRAW_TOOLS, editorLayer, featurePick, type Tool } from "@/viewer/edits";
+import type { Geometry } from "@/viewer/geometry";
 import type { View, Viewer } from "@/viewer/viewer";
 import { useAnnotations, useObjects } from "./annotations";
 import { ChannelPanel } from "./ChannelPanel";
@@ -223,6 +224,20 @@ export function App() {
     });
     setRight(true);
   }, []);
+
+  // a polygon picked as a pixel far out is known only by its centre: get its outline
+  useEffect(() => {
+    const ac = new AbortController();
+    const want = new Map<string, number[]>();
+    for (const p of selection) if (p.kind === "polygon" && !p.shape) want.set(p.layerId, [...(want.get(p.layerId) ?? []), p.objectId]);
+    for (const [layerId, ids] of want)
+      getJSON<{ features: { id: number; geometry: Geometry; properties: { group: number } }[] }>(
+        `layers/${encodeURIComponent(layerId)}/features?ids=${ids.slice(0, 1000).join(",")}`, ac.signal).then((r) => {
+        const got = new Map(r.features.map((f) => [f.id, featurePick(layerId, { id: f.id, group: f.properties.group, geometry: f.geometry })]));
+        setSelection((old) => old.map((p) => (p.layerId === layerId && !p.shape && got.get(p.objectId)) || p));
+      }, () => undefined); // the mark at its centre stays
+    return () => ac.abort();
+  }, [selection]);
 
   // what is drawn under the cursor changes with label styles and channel settings
   const drawnUnder = useMemo(() => [styles, ch.settings], [styles, ch.settings]);

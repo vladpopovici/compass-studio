@@ -313,7 +313,7 @@ layers:
   keeps its own value; the sliders show the band you are in, and sizes
   switch when you zoom across a band:
 
-  | Band | µm per screen px | On a 0.47 µm/px slide | Points / Centres | Lines |
+  | Band | µm per screen px | On a 0.47 µm/px slide | Points | Lines |
   |---|---|---|---|---|
   | high magnification | under 2.5 | levels 0–2 | 5–100 µm (20) | 0.5–10 µm (1.5) |
   | medium magnification | 2.5–12 | levels 3–4 | 20–200 µm (60) | 2–40 µm (6) |
@@ -322,12 +322,11 @@ layers:
   (defaults in brackets). Hover a slider for its range and how many screen
   pixels it covers now. Everything is at least 1 px wide. Images without a
   calibration assume 0.5 µm/px.
-- Points: point diameter. Centres: the diameter of the dots that stand in
-  for polygons too small to draw (below).
+- Points: point diameter.
 - Lines: polygon outline and polyline width.
-- Shapes (polygons): the smallest on-screen size, in screen pixels, at
-  which a polygon is drawn as a shape (default 8 px, range 2–64); smaller
-  ones are drawn as dots. It applies from pyramid level 2 outward (below).
+- Min. area (polygons): the smallest area on screen, in screen pixels
+  squared, at which a polygon is drawn as a contour (default 16 px²,
+  range 1–400); smaller ones are single pixels (below).
 - Outline and Fill (polygons): outlines on or off, and the fill opacity
   (0: outlines only; default 30 %).
 - Opacity: the whole layer.
@@ -350,21 +349,28 @@ is available); its cross, the lock again or `g` releases the layer. There
 is one working layer at a time; it follows its layer to an editable copy
 and is released when you switch slides.
 
-**Level of detail.** At pyramid levels 0 and 1 (down to 25 % zoom) every
-polygon is drawn as a shape. From level 2 outward (25 % and below) each
-polygon is drawn by its size on screen: when its
-bounding box covers at least Shapes × Shapes screen pixels (by area), it is
-drawn as a shape; otherwise as a dot at the centre of its bounding box, in
-its group colour and sized like points ("Centres"). So tissue regions stay
-shapes at fit, while cells become dots as you zoom out (with 8 px, a cell
-under about 15 µm across on a 0.47 µm/px slide is a dot from level 2, that
-is from about 1.9 µm per screen pixel). The size is judged at the start of each pyramid level, so polygons
-switch when you zoom across a level, not continuously. Polygons are
-fetched by area as you pan and zoom, so a layer of a million cells opens
-at once; the first fully zoomed-out view of a large slide can take several
-seconds (2.7 million nuclei and large tissue regions: about 11 s). The
-image stays responsive meanwhile. From level 3 inward a change of
-Shapes applies at once; zoomed out further it refetches the tiles in view.
+**Level of detail.** At every zoom each polygon is drawn by its size on
+screen: when its bounding box covers at least "Min. area" screen pixels it
+is drawn as a contour with its fill; otherwise it is a single screen pixel
+at the centre of its bounding box, in its group colour. Holes do not count.
+The bounding box is larger than a thin diagonal shape, so such shapes stay
+contours a little longer. So tissue regions stay contours at fit, while
+cells become pixels as you zoom out: with 16 px² on a 0.47 µm/px slide, a
+cell 6 µm across is a contour down to about 30 % zoom. The switch follows
+the zoom continuously, with nothing fetched or rebuilt for it, and moving
+the slider applies at once from level 3 inward; zoomed out further it
+refetches the tiles in view.
+
+A pixel is easy to hit: anywhere within about 2 pixels of it counts.
+Hovering enlarges it, and a selected one gets a ring and its true outline.
+Where many polygons share a pixel, the one with the highest id is on top,
+so far out in dense tissue the colours show which group is on top, not
+which is most frequent. Hide groups to see the others.
+
+Polygons are fetched by area as you pan and zoom, so a layer of a million
+cells opens at once; the first fully zoomed-out view of a large slide can
+take several seconds (2.7 million nuclei and large tissue regions: about
+11 s). The image stays responsive meanwhile.
 
 Point and polyline layers load when a slide opens (all at once, a spinner
 shows while loading). The first load of a large layer after a server start

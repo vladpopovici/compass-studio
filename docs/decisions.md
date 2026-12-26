@@ -333,6 +333,45 @@ the owner in normal use. Details: `docs/spikes/S2.md` (milestone 3).
   for binary data, so the last edge was missing (fixed 2026-11-17): the
   client draws outlines from a copy of the rings with the first vertex
   repeated.
+- Small polygons are single pixels (2026-12-26, chosen by the owner;
+  supersedes the per-polygon rule of 2026-11-16 and the levels-0-and-1
+  rule of earlier the same day, both below). Reason: the dots that stood
+  in for small polygons had sizes in microns, which did not follow the
+  screen resolution; they covered their neighbours and the tissue. One
+  rule at every zoom: a polygon whose bounding box covers less than
+  `minShapeArea` screen px^2 (default 16, per layer, 1 to 400) is one
+  screen pixel (one CSS pixel on high-density screens) at the centre of
+  that box, in its group colour; otherwise contour and fill. Holes are
+  ignored. Box area and centre come from the R-tree, so nothing is
+  decoded for small polygons; the box overestimates thin diagonal shapes,
+  which stay contours a little longer. POINT objects keep their sizes.
+  The cutoff follows the current zoom without a refetch or a rebuild
+  (`web/src/viewer/bysize.ts`): the shapes of a group are sorted by area,
+  so those large enough are a prefix of the buffer and only the drawn
+  count changes; the pixels carry their area and the vertex shader drops
+  the large ones. Both compare the same float32 values, so each polygon
+  is drawn exactly once. A group's contour buffers are made when its
+  first polygon is large enough. Above level 3 the server splits by area
+  at the start of the level, as before, with the same setting. Pixels are
+  drawn 5 px wide for picking and when hovered. Edited objects follow the
+  same rule. A polygon picked where only its centre is loaded gets its
+  outline through `features?ids=`.
+  Default 16: on a real slide with 2.65M nuclei (median box side 12 px)
+  nuclei are pixels for 0.4 % at zoom 0, 41 % at -1.5, 97 % at -2.5 and
+  all from -3.5; 9 or 25 px^2 give 16 or 65 % at -1.5.
+  Measured (three runs, Chromium, laptop with integrated graphics, dense
+  area): longest pause of a zoom step 83 to 105 ms to -1.5, 32 to 34 ms
+  to -2.5, 72 to 97 ms to -3.5; panning frame p95 23 to 25, 26 to 31 and
+  38 to 41 ms there; whole slide complete in 10.9 to 11.5 s.
+  Known limit: pixels are drawn in id order, so where several share a
+  pixel the highest id shows. In that store ids follow the class: the
+  most frequent class (62 % of the nuclei) is on top in 3 % of the
+  occupied pixels at whole slide. Open item (section 8).
+- Polygon buffers per tile (2026-12-26): every tile keeps buffers of its
+  own for the polygons inside it; polygons crossing a tile border and
+  those of light tiles share one deduplicated set; at most two sets are
+  made per frame, and tiles out of view are not drawn. This replaces the
+  merged buffers of 2026-11-16, whose rebuild was the longest pause.
 - Contours only at levels 0 and 1 (2026-12-26, chosen by the owner;
   revises the per-polygon rule of 2026-11-16): at pyramid levels 0 and 1
   every polygon is drawn as a shape; the size rule applies from level 2
@@ -674,7 +713,7 @@ baseline (D5).
   for now: browsers only use it over TLS, which on 127.0.0.1 means
   self-signed certificates or a locally installed CA.
 - Zoomed-out level of detail (D6): polygons switch to centroids by
-  on-screen size (2026-11-16, from level 2 outward since 2026-12-26). A
+  on-screen size (2026-11-16), drawn as single pixels since 2026-12-26. A
   whole-slide view still loads every centre: 2.65M nuclei, 48 MB, 3.5 to
   4.6 s with two requests at a time; the 110 large outlines there take
   another 5.9 s the first time. A precomputed coarse overview is stage 2.
@@ -687,9 +726,10 @@ baseline (D5).
   layer takes 3.8 s (1M cells); a cached or precomputed coarse level, or
   the density raster, would remove it. Merging tiles re-uploads the whole
   visible set on each change (frame p99 49 ms at level 3 in a dense area);
-  incremental buffers would smooth it if real stores show it. They do
-  (2026-12-26): with 360k to 600k polygons loaded a rebuild takes 110 to
-  155 ms and is the longest frame pause while tiles arrive (150 to
-  290 ms). Buffers per tile are the likely fix.
+  incremental buffers would smooth it if real stores show it. They did;
+  done 2026-12-26 with buffers per tile (D6).
+- Far out, the class shown where many polygons share a pixel follows the
+  object ids, not the frequencies (D6). Options: draw the most frequent
+  group of each pixel, or an order set per layer.
 - On Ctrl+C the server finishes the requests it is working on (4 to 5 s with
   a slow whole-slide request, 0.3 s when idle).

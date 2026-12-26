@@ -9,10 +9,10 @@ error shown without a token, and no console errors. If the first image has
 label maps: the panel, label values under the cursor, `l` and class toggles.
 If it has a point layer with at least 1000 points: hover, click selection
 and the inspector's attributes, Shift+click, Esc, and group toggles. If it
-has a polygon layer with at least 100 polygons: only shapes at levels 0 and
-1, tile requests (limit, abort, retry), shapes zoomed in (hover, click, inspector, outline and fill controls, the outline's closing edge,
-the working layer: lock, chip, `g`, drawing order, dimming and picking)
-and centres zoomed out; with a polyline layer, its line width control. With
+has a polygon layer with at least 100 polygons: shapes or single pixels by
+size at every zoom, tile requests (limit, abort, retry), hover, click,
+inspector, outline and fill controls, the outline's closing edge, the
+working layer (lock, chip, `g`, drawing order, dimming and picking); with a polyline layer, its line width control. With
 a multichannel image: the Channels tab, one layer and one request stream
 per shown channel, contrast without refetching, values under the cursor,
 Auto, the 8-channel limit (if an image has more than 8), memory and Reset.
@@ -197,30 +197,75 @@ WATCH_FETCH = """(() => { if (window.__ann) return 1; const real = window.fetch;
   }; return 1; })()"""
 
 
-async def check_contour_levels(ff, check, layer):
-    """Levels 0 and 1: every polygon is a shape. From level 2: by size. No refetch between them."""
+# polygons of a layer whose bounding box covers at least `area` screen px^2 now, counted from the data
+LARGE = """((L, area) => { const s = window.__cs.ann.sources.current.get(L).polygons, k = 4 ** window.__cs.viewer.view().zoom;
+  return s.pixels.reduce((n, b) => n + b.areas.reduce((m, a) => m + (a * k >= area), 0), 0); })"""
+
+# a polygon drawn as a pixel, on its own on screen: its id and where it is
+LONE_PIXEL = """((L) => { const s = window.__cs.ann.sources.current.get(L).polygons, v = window.__cs.viewer;
+  const vp = v.deck.getViewports()[0], r = v.deck.getCanvas().getBoundingClientRect(), at = [];
+  for (const b of s.pixels) for (let i = 0; i < b.count; i++) {
+    const [x, y] = vp.project([b.positions[2 * i], b.positions[2 * i + 1]]);
+    if (x > -40 && y > -40 && x < vp.width + 40 && y < vp.height + 40) at.push([x, y, b.areas[i], b.objectId(i)]); }
+  for (const [x, y, a, id] of at) {
+    if (a >= s.cutoff || x < 40 || y < 40 || x > vp.width - 40 || y > vp.height - 40) continue;
+    if (at.some(o => o[3] !== id && Math.abs(o[0] - x) < 14 && Math.abs(o[1] - y) < 14)) continue;
+    return JSON.stringify({ x, y, left: r.left, top: r.top, id }); }
+  return null; })"""
+
+
+async def check_size_rule(ff, check, layer):
+    """Every polygon is a shape or a pixel by its size at the current zoom, with no refetch or rebuild."""
+    src = f"window.__cs.ann.sources.current.get('{layer}').polygons"
     await ff.eval(WATCH_FETCH)
-    z0 = await ff.eval("window.__cs.viewer.view().zoom")
-    got = {}
-    for z in (0, -0.5, -1, -1.5, -1.99):
-        await zoom_to(ff, layer, z)
-        got[z] = json.loads(await ff.eval(poly_stats(layer)))
-    check(all(s["centres"] == 0 and s["shapes"] == s["polygons"] > 0 for s in got.values()),
-          f"levels 0 and 1 draw every polygon as a shape: { {z: s['shapes'] for z, s in got.items()} }")
+    v0 = json.loads(await ff.eval("JSON.stringify(window.__cs.viewer.view())"))
+    await zoom_to(ff, layer, -3.9)  # the widest view of the zoom range below: every tile is loaded
     await ff.eval("window.__ann.urls.length = 0, 1")
-    await zoom_to(ff, layer, -2.01)
-    st = json.loads(await ff.eval(poly_stats(layer)))
-    n = await ff.eval("window.__ann.urls.length")
-    check(st["centres"] > 0 and st["polygons"] >= got[-1.99]["polygons"],
-          f"level 2 draws small polygons as centres: {st['shapes']} shapes, {st['centres']} centres")
-    await zoom_to(ff, layer, -1.99)
-    n2 = await ff.eval("window.__ann.urls.length")
-    urls = await ff.eval("new Set(window.__ann.urls).size")
-    check(n2 == n and urls == n, f"crossing between levels 1 and 2 fetches nothing twice ({n} requests for tiles that came into view)")
-    await zoom_to(ff, layer, -2.5)
-    st = json.loads(await ff.eval(poly_stats(layer)))
-    check(st["centres"] > 0, f"the size rule applies at zoom -2.5: {st['shapes']} shapes, {st['centres']} centres")
-    await zoom_to(ff, layer, z0)
+    n, got, ok, built = None, {}, True, await ff.eval(f"{src}.blockNumber")
+    for z in (0, -1, -1.9, -2.1, -2.6, -3, -3.4, -3.9):
+        await zoom_to(ff, layer, z)
+        st, want = json.loads(await ff.eval(poly_stats(layer))), await ff.eval(f"{LARGE}('{layer}', 16)")
+        ok = ok and st["shapes"] == want and st["shapes"] + st["pixels"] == st["polygons"]
+        got[z] = (st["shapes"], st["pixels"])
+    urls = await ff.eval("window.__ann.urls.length")
+    check(ok and got[0][0] > got[0][1] and got[-3.9][1] > got[-3.9][0], f"(shapes, pixels) follow the size on screen: {got}")
+    check(urls == 0, f"zooming between levels 0 and 3 fetches nothing again ({urls} requests)")
+    px = await ff.eval(f"{LONE_PIXEL}('{layer}')")
+    for _ in range(8):
+        if px:
+            break
+        await ff.eval("(() => { const v = window.__cs.viewer, w = v.view(); v.setViewState({ target: [w.x + 1500, w.y, 0], zoom: w.zoom + 0.1 }); return 1; })()")
+        await asyncio.sleep(0.3)
+        await polygons_loaded(ff, layer)
+        px = await ff.eval(f"{LONE_PIXEL}('{layer}')")
+    if not px:
+        print("SKIP one pixel per small polygon (none on its own in view)")
+    else:
+        px = json.loads(px)
+        ids = [await ff.eval(f"window.__cs.viewer.pickAt({px['x'] + dx}, {px['y'] + dy})?.objectId ?? null") for dx, dy in ((0, 0), (1.5, 0), (0, -1.5))]
+        check(set(ids) == {px["id"]}, f"a pixel is picked, with a small tolerance: {ids}")
+        n = await changed_pixels(ff, layer, px)
+        check(n == 1, f"a small polygon is drawn as exactly one screen pixel ({n})")
+    await ff.eval(f"window.__cs.viewer.setViewState({{target: [{v0['x']}, {v0['y']}, 0], zoom: {v0['zoom']}}}), 1")
+    await polygons_loaded(ff, layer)
+
+
+async def changed_pixels(ff, layer, px) -> int:
+    """Screen pixels around a point that change when the layer is hidden."""
+    import tempfile
+
+    from PIL import Image, ImageChops
+    x, y = round(px["left"] + px["x"]), round(px["top"] + px["y"])
+    shots = []
+    await ff.mouse([{"type": "pointerMove", "x": 700, "y": 8}])
+    for button in ("Hide layer", "Show layer"):
+        await asyncio.sleep(0.5)
+        with tempfile.TemporaryDirectory() as d:
+            await ff.screenshot(pathlib.Path(d) / "s.png")
+            shots.append(Image.open(pathlib.Path(d) / "s.png").convert("RGB").crop((x - 6, y - 6, x + 7, y + 7)))
+        await ff.eval(f"document.querySelector('[data-layer=\"{layer}\"] button[aria-label=\"{button}\"]').click(), 1")
+    d = ImageChops.difference(*shots)
+    return sum(any(p) for p in (d.getpixel((i, j)) for i in range(d.width) for j in range(d.height)))
 
 
 async def check_polygon_requests(ff, check, layer):
@@ -261,14 +306,14 @@ async def check_polygon_requests(ff, check, layer):
 
 
 async def check_polygons(ff, check, shots):
-    """Polygons by on-screen size: small ones as centres, large ones as shapes."""
+    """Polygons by on-screen size: small ones as single pixels, large ones as shapes."""
     layer = await ff.eval(f"{POLYS}.dataset.layer")
     name = await ff.eval(f"{POLYS}.querySelector('span.font-medium').textContent")
     await ff.key("0")
     await asyncio.sleep(1.5)
     await ff.wait_for(TILES_IDLE)
     st = json.loads(await ff.eval(poly_stats(layer)))
-    check(st["centres"] > 0 and st["shapes"] < st["centres"], f"most of {name} drawn as centres at fit: {st}")
+    check(st["pixels"] > 0 and st["shapes"] < st["pixels"], f"most of {name} drawn as pixels at fit: {st}")
     others = await ff.eval("[...document.querySelectorAll('[data-polygons]')].filter(e => +e.dataset.polygons > 0)"
                            f".map(e => e.dataset.layer).filter(l => l !== '{layer}')")
     if others:  # e.g. tissue regions: large enough to stay shapes at fit
@@ -276,7 +321,7 @@ async def check_polygons(ff, check, shots):
         check(any(b["shapes"] > 0 for b in big), f"large polygons drawn as shapes at fit: {big}")
     await click_buttons(ff, "None", but=layer)  # only this layer's objects can be picked
     centre = await hover_point(ff, prefix=f"{name} ›")
-    check(centre is not None, f"hovering a polygon centre names it: {centre}")
+    check(centre is not None, f"hovering a polygon drawn as a pixel names it: {centre}")
     if centre:  # zoom in around it (the wheel keeps the point under the cursor)
         for _ in range(7):
             await ff.wheel(centre[0], centre[1], -600)
@@ -285,7 +330,7 @@ async def check_polygons(ff, check, shots):
     await ff.wait_for(TILES_IDLE)
     await ff.wait_for(f"window.__cs.ann.sources.current.get('{layer}').polygons.stats.pending === 0", 30)
     await asyncio.sleep(0.3)
-    # a zoomed-out dot is wider than its cell: put the polygon nearest the view centre in the middle
+    # a pixel is easier to hit than its polygon: put the polygon nearest the view centre in the middle
     await ff.eval(f"""(() => {{ const v = window.__cs.viewer, w = v.view(); let best = Infinity, at = null;
       for (const s of window.__cs.ann.sources.current.get('{layer}').polygons.shapes)
         for (let i = 0; i < s.count; i++) {{ const j = 2 * s.starts[i], x = s.positions[j], y = s.positions[j + 1];
@@ -294,19 +339,19 @@ async def check_polygons(ff, check, shots):
     await polygons_loaded(ff, layer)
     st = json.loads(await ff.eval(poly_stats(layer)))
     check(st["shapes"] > 0, f"polygons drawn as shapes zoomed in: {st}")
-    await check_contour_levels(ff, check, layer)
+    await check_size_rule(ff, check, layer)
     await check_polygon_requests(ff, check, layer)
-    # from level 2 outward the cutoff slider moves polygons between shapes and centres, without a refetch here
+    # the area slider moves polygons between shapes and pixels, without a refetch here
     z0 = await ff.eval("window.__cs.viewer.view().zoom")
     await zoom_to(ff, layer, -2.5)
     st = json.loads(await ff.eval(poly_stats(layer)))
-    slider = f"{POLYS}.querySelector('[aria-label=\"Shapes from (px)\"]')"
-    await ff.eval(f"{SET_RANGE}({slider}, 64)")
+    slider = f"{POLYS}.querySelector('[aria-label=\"Contours from (px²)\"]')"
+    await ff.eval(f"{SET_RANGE}({slider}, 400)")
     await asyncio.sleep(0.5)
     st2 = json.loads(await ff.eval(poly_stats(layer)))
     check(st2["shapes"] < st["shapes"] and st2["polygons"] == st["polygons"],
-          f"'Shapes from' 64 px turns small polygons into centres: {st['shapes']} -> {st2['shapes']} shapes")
-    await ff.eval(f"{SET_RANGE}({slider}, 2)")
+          f"a minimum area of 400 px² turns more polygons into pixels: {st['shapes']} -> {st2['shapes']} shapes")
+    await ff.eval(f"{SET_RANGE}({slider}, 16)")
     await asyncio.sleep(0.5)
     await zoom_to(ff, layer, z0)
     check(await ff.eval(f"!!{POLYS}.querySelector('[aria-label=\"Fill opacity\"]') && "
@@ -391,9 +436,9 @@ LAYER_POINT = """((L) => {
   }
   return null; })"""
 
-# deck layers of one annotation layer: poly-, centres-, points-, lines-, overlay- followed by its id
+# deck layers of one annotation layer: poly-, pixels-, points-, lines-, overlay- followed by its id
 DECK_ORDER = """((L) => JSON.stringify(window.__cs.viewer.deck.props.layers.map(l => {
-  const m = l.id.match(/^(poly|centres|points|lines|overlay)-(.*?)(-\\d+(-outline)?)?$/);
+  const m = l.id.match(/^(poly|pixels|points|lines|overlay)-(.*?)(-\\d+){0,2}(-outline)?$/);
   return m ? [m[2] === L, l.props.opacity, l.props.pickable] : null; }).filter(Boolean)))"""
 
 
@@ -616,6 +661,20 @@ async def check_editing(ff, check, shots, base, token, image):
     await ff.chord(CTRL, SHIFT, "z")
     await settle_edit()
     check(n_undo == 0 and await ff.eval(overlay) == 1, "Ctrl+Z undoes, Ctrl+Shift+Z redoes")
+
+    # an edited polygon follows the size rule too: far out it is one pixel, still picked
+    v0 = json.loads(await ff.eval("JSON.stringify(window.__cs.viewer.view())"))
+    drawn = ("JSON.stringify(window.__cs.edit.overlayEntries.filter(e => e.source.layerId === window.__cs.edit.target?.layerId)"
+             ".map(e => [e.source.shown.length, e.source.pixels?.features.length ?? 0])[0])")
+    near = json.loads(await ff.eval(drawn))
+    await ff.eval(f"window.__cs.viewer.setViewState({{target: [{v0['x'] - 60}, {v0['y'] - 50}, 0], zoom: -6}}), 1")
+    await asyncio.sleep(1)
+    far = json.loads(await ff.eval(drawn))
+    hit = await ff.eval("(() => { const v = window.__cs.viewer, w = v.view(); const p = v.pickAt(w.width / 2, w.height / 2);"
+                        " return p && p.layerId === window.__cs.edit.target?.layerId && !!p.shape; })()")
+    check(near == [1, 0] and far == [0, 1] and hit, f"an edited polygon is a shape near and one pixel far out: {near} -> {far}, picked: {hit}")
+    await ff.eval(f"window.__cs.viewer.setViewState({{target: [{v0['x']}, {v0['y']}, 0], zoom: {v0['zoom']}}}), 1")
+    await asyncio.sleep(1)
 
     # vertex editing and moving
     await ff.key("v")

@@ -1,7 +1,7 @@
 // Point layers (milestone 5, decision D6): the whole layer's points as one
 // Arrow buffer (`point-layer` v1: object_id, x, y, group), drawn as a binary
 // ScatterplotLayer, filtered by group on the GPU and picked by index.
-// `PointBuffers` also draws polygon centres when zoomed out (polygons.ts).
+// `PointBuffers` also draws small polygons as single pixels (polygons.ts, bysize.ts).
 //
 // Group filtering uses DataFilterExtension categories (S3). With binary
 // attributes deck compares the raw attribute value with bits of a mask it
@@ -24,6 +24,7 @@ import { ScatterplotLayer } from "@deck.gl/layers";
 import { tableFromIPC } from "apache-arrow";
 import { authHeaders, type LayerInfo } from "../api";
 import { groupColor, rgb, type AnnSource, type AnnStyle, type DrawContext, type ObjectKind, type ObjectPick } from "./annstyle";
+import { PixelLayer } from "./bysize";
 
 export const MAX_FILTER_GROUPS = 128;
 
@@ -37,7 +38,7 @@ const EXTENSIONS = [new GroupFilter({ categorySize: 1 })];
 const EXTENSIONS_HIDE = [new GroupFilter({ categorySize: 1, filterSize: 1 })];
 const HIDE_ONLY = [new DataFilterExtension({ filterSize: 1 })];
 
-/** Positions, groups and ids of points (or polygon centres), drawn as one ScatterplotLayer. */
+/** Positions, groups and ids of points (or polygon centres, given `areas`), drawn as one ScatterplotLayer. */
 export class PointBuffers {
   readonly count: number;
   private colors: Uint8Array;
@@ -49,10 +50,14 @@ export class PointBuffers {
   private hideCount = 0;
   /** point indices sorted by object id, made on first hide */
   private order: Uint32Array | null = null;
+  /** polygon centres: the smallest area */
+  private smallest = Infinity;
 
   constructor(readonly info: LayerInfo, readonly deckId: string, readonly kind: ObjectKind,
               readonly positions: Float32Array, readonly groups: Uint32Array,
-              readonly objectIds: ArrayLike<number | bigint>) {
+              readonly objectIds: ArrayLike<number | bigint>,
+              /** polygon centres: bounding-box areas, level-0 px^2 */
+              readonly areas?: Float32Array) {
     this.count = groups.length;
     this.colors = new Uint8Array(4 * this.count);
     // one `data` object per buffer set: a new one makes deck re-upload every attribute
@@ -64,6 +69,10 @@ export class PointBuffers {
         getFilterCategory: { value: groups, size: 1 },
       },
     };
+    if (areas) {
+      this.data.attributes.getRadius = { value: areas, size: 1 };
+      for (const a of areas) if (a < this.smallest) this.smallest = a;
+    }
   }
 
   objectId(index: number): number {
@@ -143,23 +152,27 @@ export class PointBuffers {
     const hidden = new Set(style.hidden);
     const shown = this.info.groups.map((g) => g.index).filter((i) => !hidden.has(i));
     const ext = this.hiding ? (filter ? EXTENSIONS_HIDE : HIDE_ONLY) : filter ? EXTENSIONS : null;
-    return new ScatterplotLayer({
+    const props = {
       id: this.deckId,
       data: this.data as never,
       visible: style.visible && inView,
       opacity: style.opacity,
       pickable: true,
       autoHighlight: true,
-      highlightColor: [255, 255, 255, 220],
+      highlightColor: [255, 255, 255, 220] as [number, number, number, number],
+      updateTriggers: { getFillColor: this.colorVersion, getFilterValue: this.hideCount },
+      ...(ext ? { extensions: ext } : {}),
+      ...(filter ? { filterCategories: shown } : {}),
+      ...(this.hiding ? { filterRange: [-0.5, 0.5] } : {}),
+    };
+    if (this.areas) return new PixelLayer({ ...props, minShapeArea: style.minShapeArea, smallest: this.smallest });
+    return new ScatterplotLayer({
+      ...props,
       // common units are level-0 px: true size in µm; at least 1 px across
       radiusUnits: "common",
       getRadius: style.sizes[band] / 2 / mpp,
       radiusMinPixels: 0.5,
       stroked: false,
-      updateTriggers: { getFillColor: this.colorVersion, getFilterValue: this.hideCount },
-      ...(ext ? { extensions: ext } : {}),
-      ...(filter ? { filterCategories: shown } : {}),
-      ...(this.hiding ? { filterRange: [-0.5, 0.5] } : {}),
     });
   }
 }

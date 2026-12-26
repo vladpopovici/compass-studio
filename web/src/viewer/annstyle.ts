@@ -27,7 +27,7 @@ export const BANDS: { id: BandId; below: number; name: string }[] = [
 
 export interface Range { min: number; max: number; def: number }
 
-/** point (and polygon centre) diameters, µm */
+/** point diameters, µm */
 export const POINT_SIZES: Record<BandId, Range> = {
   high: { min: 5, max: 100, def: 20 },
   medium: { min: 20, max: 200, def: 60 },
@@ -52,24 +52,24 @@ export interface AnnStyle {
   colors: Record<number, string>;
   /** whole layer */
   opacity: number;
-  /** point and polygon-centre diameter per band, µm */
+  /** point diameter per band, µm */
   sizes: Record<BandId, number>;
   /** polygon outline and polyline width per band, µm */
   widths: Record<BandId, number>;
   /** polygon fill, 0 to 1 (0: outlines only) */
   fillOpacity: number;
   outline: boolean;
-  /** polygons whose bounding box is at least this many screen px on a side (by area) are shapes, smaller ones centres */
-  minShapePx: number;
+  /** polygons whose bounding box covers at least this many screen px^2 are contours, smaller ones a single pixel */
+  minShapeArea: number;
 }
 
-/** range of `minShapePx` */
-export const MIN_SHAPE_PX: Range = { min: 2, max: 64, def: 8 };
+/** range of `minShapeArea`, screen px^2 */
+export const MIN_SHAPE_AREA: Range = { min: 1, max: 400, def: 16 };
 
 export const DEFAULT_ANN_STYLE: AnnStyle = {
   visible: true, hidden: [], colors: {}, opacity: 0.9,
   sizes: defaults(POINT_SIZES), widths: defaults(LINE_WIDTHS), fillOpacity: 0.3, outline: true,
-  minShapePx: MIN_SHAPE_PX.def,
+  minShapeArea: MIN_SHAPE_AREA.def,
 };
 
 /** used when the image has no calibration */
@@ -145,9 +145,10 @@ export interface AnnSource {
 
 /** Selected objects drawn above everything: a dark line under a white one,
  * visible on light and dark colours alike. Points get a ring a little larger
- * than `pointUm` (the largest point size in use), shapes their outline. */
+ * than `pointUm` (the largest point size in use), shapes their outline, and
+ * polygons a small ring too while they are tiny on screen. */
 export function selectionLayers(picks: ObjectPick[], pointUm: number, mpp: number): Layer[] {
-  const dots = picks.filter((p) => !p.shape);
+  const dots = picks.filter((p) => !p.shape && p.kind === "point"), polygons = picks.filter((p) => p.kind === "polygon");
   const paths = picks.flatMap((p) => p.shape ? p.shape.paths.map((path) => ({ path, closed: p.shape!.closed })) : []);
   const r = (pointUm / 2 / mpp) * 1.3;
   const out: Layer[] = [];
@@ -158,6 +159,12 @@ export function selectionLayers(picks: ObjectPick[], pointUm: number, mpp: numbe
         radiusUnits: "common", getRadius: r, radiusMinPixels: 5, stroked: true, filled: false,
         lineWidthUnits: "pixels", getLineWidth: width, getLineColor: [...color], updateTriggers: { getRadius: r },
       }));
+    if (polygons.length)
+      out.push(new SmallRingLayer({
+        id: `selection-rings-${name}`, data: polygons, getPosition: (p) => [p.x, p.y],
+        radiusUnits: "common", getRadius: halfDiagonal, radiusMinPixels: RING_PX, stroked: true, filled: false,
+        lineWidthUnits: "pixels", getLineWidth: width, getLineColor: [...color],
+      }));
     if (paths.length)
       out.push(new PathLayer<{ path: Float32Array; closed: boolean }>({
         id: `selection-paths-${name}`, data: paths,
@@ -166,6 +173,28 @@ export function selectionLayers(picks: ObjectPick[], pointUm: number, mpp: numbe
       }));
   }
   return out;
+}
+
+const RING_PX = 8;
+
+/** Rings of `RING_PX` around objects smaller than that; none around larger ones. */
+class SmallRingLayer extends ScatterplotLayer<ObjectPick> {
+  static layerName = "SmallRingLayer";
+
+  getShaders() {
+    const s = super.getShaders();
+    return { ...s, inject: { ...s.inject, "vs:#main-end": `
+  if (project_size_to_pixel(instanceRadius, UNIT_COMMON) >= ${RING_PX}.0) gl_Position = vec4(0.0);
+` } };
+  }
+}
+
+/** Half the diagonal of a polygon's bounding box (0 while only its centre is known). */
+function halfDiagonal(p: ObjectPick): number {
+  const ring = p.shape?.paths[0];
+  let r = 0;
+  if (ring) for (let i = 0; i < ring.length; i += 2) r = Math.max(r, Math.hypot(ring[i] - p.x, ring[i + 1] - p.y));
+  return r;
 }
 
 function closeRing(p: Float32Array): Float32Array {

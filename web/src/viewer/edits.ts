@@ -5,6 +5,9 @@
 // their current GeoJSON, one OverlaySource per editable layer. Objects being
 // edited are hidden in both and live in the editor layer
 // (editable-layers' EditableGeoJsonLayer, CARTESIAN coordinates, S5).
+//
+// Changed polygons follow the size rule of the bulk layers (bysize.ts): small
+// on screen, they are single pixels. There are few, so they are split here.
 
 import { COORDINATE_SYSTEM, type Layer } from "@deck.gl/core";
 import {
@@ -12,8 +15,11 @@ import {
   DrawRectangleMode, EditableGeoJsonLayer, ModifyMode, TranslateMode,
 } from "@deck.gl-community/editable-layers";
 import { GeoJsonLayer } from "@deck.gl/layers";
-import type { LayerInfo } from "../api";
+import type { ImageInfo, LayerInfo } from "../api";
 import { groupColor, rgb, type AnnSource, type AnnStyle, type DrawContext, type ObjectPick } from "./annstyle";
+import { areaCutoff } from "./bysize";
+import { PointBuffers } from "./points";
+import type { View } from "./viewer";
 import { centreOf, kindOf, outlineOf, type Geometry } from "./geometry";
 
 /** An object's current state, as drawn by the overlay or edited. */
@@ -33,6 +39,12 @@ export class OverlaySource implements AnnSource {
   private shown: EditFeature[] = [];
   private data: object | null = null;
   private dataKey = "";
+  /** bounding-box areas of the changed polygons, smallest first */
+  private areas: Float32Array = new Float32Array(0);
+  private cutoff = 0;
+  /** changed polygons under the cutoff */
+  private small = 0;
+  private pixels: { buffers: PointBuffers; features: EditFeature[] } | null = null;
 
   constructor(readonly info: LayerInfo) {}
 
@@ -46,6 +58,8 @@ export class OverlaySource implements AnnSource {
 
   setFeatures(f: EditFeature[]) {
     this.features = f;
+    this.areas = Float32Array.from(f.filter((x) => x.geometry.type === "Polygon"), (x) => boxArea(x.geometry)).sort();
+    this.small = this.under();
     this.data = null;
     this.onChange?.();
   }
@@ -54,17 +68,36 @@ export class OverlaySource implements AnnSource {
     return this.features.length;
   }
 
+  private under(): number {
+    const i = this.areas.findIndex((a) => a >= this.cutoff);
+    return i < 0 ? this.areas.length : i;
+  }
+
+  setView(view: View, _image: ImageInfo, style: AnnStyle) {
+    this.cutoff = areaCutoff(style.minShapeArea, 2 ** view.zoom);
+    const n = this.under();
+    if (n === this.small) return;
+    this.small = n; // polygons moved between shapes and pixels
+    this.data = null;
+    this.onChange?.();
+  }
+
   layers(ctx: DrawContext): Layer[] {
     const { style } = ctx;
     if (!style.visible || !this.features.length) return [];
     const key = style.hidden.join(",");
     if (!this.data || key !== this.dataKey) {
       const hidden = new Set(style.hidden);
-      this.shown = this.features.filter((f) => !hidden.has(f.group));
+      const all = this.features.filter((f) => !hidden.has(f.group));
+      const small = all.filter((f) => f.geometry.type === "Polygon" && boxArea(f.geometry) < this.cutoff), tiny = new Set(small);
+      this.shown = all.filter((f) => !tiny.has(f));
+      this.pixels = small.length ? { features: small, buffers: new PointBuffers(
+        this.info, `${this.deckId}-pixels`, "polygon", Float32Array.from(small.flatMap((f) => centreOf(f.geometry))),
+        Uint32Array.from(small, (f) => f.group), small.map((f) => f.id), Float32Array.from(small, (f) => boxArea(f.geometry))) } : null;
       this.data = { type: "FeatureCollection", features: this.shown.map((f) => ({ type: "Feature", id: f.id, geometry: f.geometry, properties: f })) };
       this.dataKey = key;
     }
-    return [this.layer(ctx, this.data)];
+    return [this.layer(ctx, this.data), ...(this.pixels ? [this.pixels.buffers.layer(ctx)] : [])];
   }
 
   private layer({ style, mpp, band }: DrawContext, data: object) {
@@ -106,10 +139,21 @@ export class OverlaySource implements AnnSource {
   }
 
   pick(deckLayerId: string, index: number): ObjectPick | null {
+    if (this.pixels?.buffers.owns(deckLayerId)) return featurePick(this.info.id, this.pixels.features[index]);
     if (deckLayerId !== this.deckId) return null;
     const f = this.shown[index];
     return f ? featurePick(this.info.id, f) : null;
   }
+}
+
+/** Area of a polygon's bounding box, level-0 px^2 (float32, as in the bulk layers). */
+function boxArea(g: Geometry): number {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [x, y] of (g as { coordinates: number[][][] }).coordinates[0]) {
+    x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+    y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+  }
+  return Math.fround((x1 - x0) * (y1 - y0));
 }
 
 export function featurePick(layerId: string, f: EditFeature): ObjectPick {

@@ -6,7 +6,7 @@ import { Eye, EyeOff, LoaderCircle, Lock, LockOpen } from "lucide-react";
 import type { LayerInfo, Schemas } from "@/api";
 import { Button } from "@/components/ui/button";
 import {
-  ASSUMED_MPP, bandAt, BANDS, groupColor, LINE_WIDTHS, MIN_SHAPE_PX, POINT_SIZES, umPerScreenPx,
+  ASSUMED_MPP, bandAt, BANDS, groupColor, LINE_WIDTHS, MIN_SHAPE_AREA, POINT_SIZES, umPerScreenPx,
   type AnnStyle, type BandId, type Range,
 } from "@/viewer/annstyle";
 import { MAX_FILTER_GROUPS } from "@/viewer/points";
@@ -84,7 +84,6 @@ function LayerCard({ l, scale, onChange, edit, work, onWork }: {
   const loads = [l.points, l.lines].filter((x): x is WholeLoad => !!x);
   const band = bandAt(scale.mpp, scale.zoom);
   const shapes = has("polygon");
-  const sizeLabel = has("point") ? "Points" : "Centres";
   const groupCounts = loads.some((x) => x.state === "ready")
     ? info.groups.map((g) => loads.reduce((a, x) => a + (x.state === "ready" ? x.groupCounts[g.index] ?? 0 : 0), 0))
     : null;
@@ -130,8 +129,8 @@ function LayerCard({ l, scale, onChange, edit, work, onWork }: {
              title="Sizes and widths are in microns; each band of zoom keeps its own values.">
             {band.name}{scale.assumed ? ` (${ASSUMED_MPP} µm/px assumed)` : ""}
           </p>
-          {(has("point") || shapes) && (
-            <BandSlider label={sizeLabel} ranges={POINT_SIZES} values={style.sizes} band={band.id} scale={scale}
+          {has("point") && (
+            <BandSlider label="Points" ranges={POINT_SIZES} values={style.sizes} band={band.id} scale={scale}
                         onChange={(sizes) => set({ sizes })} />
           )}
           {(shapes || has("polyline")) && (
@@ -140,12 +139,12 @@ function LayerCard({ l, scale, onChange, edit, work, onWork }: {
           )}
           {shapes && (
             <label className="flex items-center gap-2 text-muted-foreground"
-                   title="Polygons smaller than this on screen (bounding box, by area) are drawn as centre dots, larger ones as shapes. Applies from pyramid level 2 outward; closer in, every polygon is a shape.">
-              <span className="w-14 shrink-0">Shapes</span>
-              <input type="range" min={MIN_SHAPE_PX.min} max={MIN_SHAPE_PX.max} step={1} value={style.minShapePx}
-                     className="min-w-0 flex-1 accent-primary" aria-label="Shapes from (px)"
-                     onChange={(e) => set({ minShapePx: +e.target.value })} />
-              <span className="w-14 shrink-0 text-right font-mono tabular-nums">≥ {style.minShapePx} px</span>
+                   title="Polygons that cover less than this on screen (area of the bounding box) are drawn as a single pixel at their centre, larger ones as contours, at every zoom.">
+              <span className="w-14 shrink-0">Min. area</span>
+              <input type="range" min={MIN_SHAPE_AREA.min} max={MIN_SHAPE_AREA.max} step={1} value={style.minShapeArea}
+                     className="min-w-0 flex-1 accent-primary" aria-label="Contours from (px²)"
+                     onChange={(e) => set({ minShapeArea: +e.target.value })} />
+              <span className="w-14 shrink-0 text-right font-mono tabular-nums">{style.minShapeArea} px²</span>
             </label>
           )}
           {shapes && (
