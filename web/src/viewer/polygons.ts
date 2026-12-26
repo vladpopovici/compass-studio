@@ -2,7 +2,8 @@
 // per polygon by on-screen size: a polygon whose bounding box covers at
 // least `minShapePx`^2 screen px (at the start of the shown level) is drawn
 // as a shape, a smaller one as a dot at its bounding-box centre. So large
-// tissue regions stay shapes at fit while cells turn into dots.
+// tissue regions stay shapes at fit while cells turn into dots. At levels 0
+// and 1 (CONTOUR_MAX_LEVEL) every polygon is a shape, whatever its size.
 //
 // Shown level <= the layer's polygon_max_level (3): polygon tiles
 // (`polygon-tile` v1) are fetched whole on the level-3 grid (4096 x 4096
@@ -185,9 +186,12 @@ function boxes(t: ShapeTile) {
   return (t.box = { area, cx, cy });
 }
 
+/** Up to this shown level every polygon is a shape: dots there hid the contours next to them. */
+export const CONTOUR_MAX_LEVEL = 1;
+
 /** Bounding-box area (level-0 px^2) from which a polygon is drawn as a shape at a shown level. */
 export function shapeCutoff(minShapePx: number, level: number): number {
-  return (minShapePx * 2 ** level) ** 2;
+  return level <= CONTOUR_MAX_LEVEL ? 0 : (minShapePx * 2 ** level) ** 2;
 }
 
 export class PolygonSource implements AnnSource {

@@ -140,7 +140,7 @@ function LayerCard({ l, scale, onChange, edit, work, onWork }: {
           )}
           {shapes && (
             <label className="flex items-center gap-2 text-muted-foreground"
-                   title="Polygons smaller than this on screen (bounding box, by area) are drawn as centre dots; larger ones as shapes.">
+                   title="Polygons smaller than this on screen (bounding box, by area) are drawn as centre dots, larger ones as shapes. Applies from pyramid level 2 outward; closer in, every polygon is a shape.">
               <span className="w-14 shrink-0">Shapes</span>
               <input type="range" min={MIN_SHAPE_PX.min} max={MIN_SHAPE_PX.max} step={1} value={style.minShapePx}
                      className="min-w-0 flex-1 accent-primary" aria-label="Shapes from (px)"

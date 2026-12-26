@@ -9,8 +9,8 @@ error shown without a token, and no console errors. If the first image has
 label maps: the panel, label values under the cursor, `l` and class toggles.
 If it has a point layer with at least 1000 points: hover, click selection
 and the inspector's attributes, Shift+click, Esc, and group toggles. If it
-has a polygon layer with at least 100 polygons: shapes zoomed in (hover,
-click, inspector, outline and fill controls, the outline's closing edge,
+has a polygon layer with at least 100 polygons: only shapes at levels 0 and
+1, tile requests (limit, abort, retry), shapes zoomed in (hover, click, inspector, outline and fill controls, the outline's closing edge,
 the working layer: lock, chip, `g`, drawing order, dimming and picking)
 and centres zoomed out; with a polyline layer, its line width control. With
 a multichannel image: the Channels tab, one layer and one request stream
@@ -80,6 +80,9 @@ LAYER = ("[...document.querySelectorAll('[data-points]')].filter(e => +e.dataset
 
 
 async def hover_point(ff, avoid: str = "", prefix: str = "") -> tuple[int, int, str] | None:
+    # off the canvas first: a mouse already at the first position would not hover again
+    await ff.mouse([{"type": "pointerMove", "x": 700, "y": 8}])
+    await ff.wait_for(f"!({POINT_HOVER})", 5)
     for y in range(120, 620, 9):
         for x in range(320, 1300, 9):
             await ff.mouse([{"type": "pointerMove", "x": x, "y": y}])
@@ -169,6 +172,94 @@ SET_RANGE = ("((el, v) => { Object.getOwnPropertyDescriptor(HTMLInputElement.pro
              " el.dispatchEvent(new Event('input', { bubbles: true })); return 1; })")
 
 
+async def polygons_loaded(ff, layer):
+    await ff.wait_for(f"window.__cs.ann.sources.current.get('{layer}').polygons.stats.pending === 0", 30)
+    await asyncio.sleep(0.3)  # merged on the next frame
+
+
+async def zoom_to(ff, layer, zoom):
+    await ff.eval(f"window.__cs.viewer.zoomTo({zoom}), 1")
+    await asyncio.sleep(0.5)
+    await polygons_loaded(ff, layer)
+
+
+# counts requests for annotation tiles and polygons; `fail` makes the next ones fail
+WATCH_FETCH = """(() => { if (window.__ann) return 1; const real = window.fetch;
+  window.__ann = { urls: [], fail: 0, running: 0, most: 0, aborted: 0 };
+  window.fetch = (u, o) => {
+    if (!/layers\\/[^/]+\\/(tiles|polygons)/.test(String(u))) return real(u, o);
+    const w = window.__ann;
+    w.urls.push(String(u));
+    if (w.fail > 0) { w.fail--; return Promise.reject(new TypeError('test failure')); }
+    w.most = Math.max(w.most, ++w.running);
+    o.signal.addEventListener('abort', () => w.aborted++);
+    return real(u, o).finally(() => w.running--);
+  }; return 1; })()"""
+
+
+async def check_contour_levels(ff, check, layer):
+    """Levels 0 and 1: every polygon is a shape. From level 2: by size. No refetch between them."""
+    await ff.eval(WATCH_FETCH)
+    z0 = await ff.eval("window.__cs.viewer.view().zoom")
+    got = {}
+    for z in (0, -0.5, -1, -1.5, -1.99):
+        await zoom_to(ff, layer, z)
+        got[z] = json.loads(await ff.eval(poly_stats(layer)))
+    check(all(s["centres"] == 0 and s["shapes"] == s["polygons"] > 0 for s in got.values()),
+          f"levels 0 and 1 draw every polygon as a shape: { {z: s['shapes'] for z, s in got.items()} }")
+    await ff.eval("window.__ann.urls.length = 0, 1")
+    await zoom_to(ff, layer, -2.01)
+    st = json.loads(await ff.eval(poly_stats(layer)))
+    n = await ff.eval("window.__ann.urls.length")
+    check(st["centres"] > 0 and st["polygons"] >= got[-1.99]["polygons"],
+          f"level 2 draws small polygons as centres: {st['shapes']} shapes, {st['centres']} centres")
+    await zoom_to(ff, layer, -1.99)
+    n2 = await ff.eval("window.__ann.urls.length")
+    urls = await ff.eval("new Set(window.__ann.urls).size")
+    check(n2 == n and urls == n, f"crossing between levels 1 and 2 fetches nothing twice ({n} requests for tiles that came into view)")
+    await zoom_to(ff, layer, -2.5)
+    st = json.loads(await ff.eval(poly_stats(layer)))
+    check(st["centres"] > 0, f"the size rule applies at zoom -2.5: {st['shapes']} shapes, {st['centres']} centres")
+    await zoom_to(ff, layer, z0)
+
+
+async def check_polygon_requests(ff, check, layer):
+    """Annotation requests: few at once, aborted out of view and asked again, retried when they fail."""
+    src = f"window.__cs.ann.sources.current.get('{layer}').polygons"
+    states = f"JSON.stringify({src}.needed.map(k => {src}.entries.get(k)?.state ?? 'none'))"
+    await ff.eval(WATCH_FETCH)
+    v = json.loads(await ff.eval("JSON.stringify(window.__cs.viewer.view())"))
+    want = (await ff.eval(f"{src}.stats.polygons"))
+    go = "window.__cs.viewer.setViewState({{target: [{x}, {y}, 0], zoom: {z}}}), 1"
+    here = go.format(x=v["x"], y=v["y"], z=v["zoom"])
+    # forget the tiles, start loading, leave at once, come back
+    await ff.eval("window.__ann.most = 0, window.__ann.aborted = 0, 1")
+    for _ in range(3):
+        await ff.eval(f"{src}.entries.clear(), {src}.neededKey = '', {here}")
+        await ff.eval(f"{src}.neededKey = '', {go.format(x=v['x'] + 60000, y=v['y'] + 60000, z=0)}")
+        await ff.eval(f"{src}.neededKey = '', {here}")
+    await polygons_loaded(ff, layer)
+    st, w = json.loads(await ff.eval(states)), json.loads(await ff.eval("JSON.stringify(window.__ann)"))
+    n = await ff.eval(f"{src}.stats.polygons")
+    check(set(st) == {"ready"} and n == want, f"tiles aborted out of view load again ({w['aborted']} aborted, {n} polygons)")
+    check(1 <= w["most"] <= 2, f"at most 2 annotation requests at once ({w['most']})")
+    # the next two requests fail: tried again, nothing missing
+    await ff.eval(f"window.__ann.fail = 2, {src}.entries.clear(), {src}.neededKey = '', {here}")
+    await polygons_loaded(ff, layer)
+    st, n = json.loads(await ff.eval(states)), await ff.eval(f"{src}.stats.polygons")
+    check(set(st) == {"ready"} and n == want, f"failed tiles are fetched again ({n} polygons)")
+    # a request that keeps failing is given up, and tried again when it comes back into view
+    await ff.eval(f"window.__ann.urls.length = 0, window.__ann.fail = 1e9, {src}.entries.clear(), {src}.neededKey = '', {here}")
+    await polygons_loaded(ff, layer)
+    st, tries = json.loads(await ff.eval(states)), await ff.eval("window.__ann.urls.length")
+    check(set(st) == {"error"} and tries == 4 * len(st), f"a failing tile is asked for 4 times ({tries} requests, {len(st)} tiles)")
+    await ff.eval(f"window.__ann.fail = 0, {go.format(x=v['x'] + 60000, y=v['y'] + 60000, z=0)}")
+    await ff.eval(here)
+    await polygons_loaded(ff, layer)
+    n = await ff.eval(f"{src}.stats.polygons")
+    check(n == want, f"and again when it comes back into view ({n} polygons)")
+
+
 async def check_polygons(ff, check, shots):
     """Polygons by on-screen size: small ones as centres, large ones as shapes."""
     layer = await ff.eval(f"{POLYS}.dataset.layer")
@@ -194,9 +285,21 @@ async def check_polygons(ff, check, shots):
     await ff.wait_for(TILES_IDLE)
     await ff.wait_for(f"window.__cs.ann.sources.current.get('{layer}').polygons.stats.pending === 0", 30)
     await asyncio.sleep(0.3)
+    # a zoomed-out dot is wider than its cell: put the polygon nearest the view centre in the middle
+    await ff.eval(f"""(() => {{ const v = window.__cs.viewer, w = v.view(); let best = Infinity, at = null;
+      for (const s of window.__cs.ann.sources.current.get('{layer}').polygons.shapes)
+        for (let i = 0; i < s.count; i++) {{ const j = 2 * s.starts[i], x = s.positions[j], y = s.positions[j + 1];
+          const d = Math.hypot(x - w.x, y - w.y); if (d < best) {{ best = d; at = [x, y]; }} }}
+      v.setViewState({{ target: [at[0], at[1], 0], zoom: w.zoom }}); return 1; }})()""")
+    await polygons_loaded(ff, layer)
     st = json.loads(await ff.eval(poly_stats(layer)))
     check(st["shapes"] > 0, f"polygons drawn as shapes zoomed in: {st}")
-    # the cutoff slider moves polygons between shapes and centres, without a refetch here
+    await check_contour_levels(ff, check, layer)
+    await check_polygon_requests(ff, check, layer)
+    # from level 2 outward the cutoff slider moves polygons between shapes and centres, without a refetch here
+    z0 = await ff.eval("window.__cs.viewer.view().zoom")
+    await zoom_to(ff, layer, -2.5)
+    st = json.loads(await ff.eval(poly_stats(layer)))
     slider = f"{POLYS}.querySelector('[aria-label=\"Shapes from (px)\"]')"
     await ff.eval(f"{SET_RANGE}({slider}, 64)")
     await asyncio.sleep(0.5)
@@ -205,6 +308,7 @@ async def check_polygons(ff, check, shots):
           f"'Shapes from' 64 px turns small polygons into centres: {st['shapes']} -> {st2['shapes']} shapes")
     await ff.eval(f"{SET_RANGE}({slider}, 2)")
     await asyncio.sleep(0.5)
+    await zoom_to(ff, layer, z0)
     check(await ff.eval(f"!!{POLYS}.querySelector('[aria-label=\"Fill opacity\"]') && "
                         f"!!{POLYS}.querySelector('[aria-label=\"Outlines\"]')"), "fill and outline controls shown")
     hit = await hover_point(ff, prefix=f"{name} ›")

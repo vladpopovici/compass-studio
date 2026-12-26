@@ -349,13 +349,15 @@ is available); its cross, the lock again or `g` releases the layer. There
 is one working layer at a time; it follows its layer to an editable copy
 and is released when you switch slides.
 
-**Level of detail.** Each polygon is drawn by its size on screen: when its
+**Level of detail.** At pyramid levels 0 and 1 (down to 25 % zoom) every
+polygon is drawn as a shape. From level 2 outward (25 % and below) each
+polygon is drawn by its size on screen: when its
 bounding box covers at least Shapes × Shapes screen pixels (by area), it is
 drawn as a shape; otherwise as a dot at the centre of its bounding box, in
 its group colour and sized like points ("Centres"). So tissue regions stay
 shapes at fit, while cells become dots as you zoom out (with 8 px, a cell
-about 10 µm across on a 0.47 µm/px slide turns into a dot around level 2
-or 3). The size is judged at the start of each pyramid level, so polygons
+under about 15 µm across on a 0.47 µm/px slide is a dot from level 2, that
+is from about 1.9 µm per screen pixel). The size is judged at the start of each pyramid level, so polygons
 switch when you zoom across a level, not continuously. Polygons are
 fetched by area as you pan and zoom, so a layer of a million cells opens
 at once; the first fully zoomed-out view of a large layer can take a few

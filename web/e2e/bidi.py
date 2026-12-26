@@ -63,14 +63,18 @@ class Firefox:
         return self
 
     async def __aexit__(self, *exc):
+        # ask the browser to quit: a confined one (snap) may not accept signals
         try:
-            await self.send("session.end", {})
+            await self.send("browser.close", {})
         except Exception:
             pass
         self._reader.cancel()
         await self.ws.close()
-        self.proc.terminate()
-        self.proc.wait(10)
+        try:
+            self.proc.wait(10)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            self.proc.wait(10)
         shutil.rmtree(self.profile, ignore_errors=True)
 
     async def _read(self):
