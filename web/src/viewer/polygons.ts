@@ -19,6 +19,13 @@
 // per group with each polygon once, rebuilt when that set of tiles or the
 // cutoff changes. Large regions are never lost and nothing is drawn twice.
 //
+// Polygons with many vertices (tissue outlines with thousands of holes) are
+// left out of the tiles (`max_vertices`, contract 1.8.0) and fetched once by
+// id, however many tiles they meet; merging treats them as one more tile.
+//
+// Requests share one small limit over all layers (annqueue.ts). Those the
+// view no longer needs are aborted, failed ones tried again a few times.
+//
 // Polygons are drawn one SolidPolygonLayer (fill, server triangles) and one
 // PathLayer (outline rings) per group: DataFilterExtension categories draw
 // nothing on binary SolidPolygonLayer data (S3), and per-group layers make
@@ -32,11 +39,19 @@ import { authHeaders, type ImageInfo, type LayerInfo } from "../api";
 import { groupColor, levelAt, rgb, type AnnSource, type AnnStyle, type DrawContext, type ObjectPick } from "./annstyle";
 import { bboxCentre, listColumn, pathData, type GroupPaths } from "./lines";
 import { PointBuffers } from "./points";
+import { annotationQueue, type RequestQueue } from "./annqueue";
 import type { View } from "./viewer";
 
 const TILE = 512;
-const MAX_INFLIGHT = 6;
 const MAX_CACHED = 400;
+/** polygons with more vertices are fetched once by id instead of with every tile */
+const MAX_TILE_VERTICES = 1000;
+/** large polygons asked for together: up to this many vertices (a larger one goes alone) and ids */
+const BATCH_VERTICES = 100_000;
+const BATCH_IDS = 50;
+/** tries of a failing request, with a pause of RETRY_MS, then twice that, ... between them */
+const MAX_TRIES = 4;
+const RETRY_MS = 500;
 
 interface ShapeTile {
   kind: "shapes";
@@ -61,11 +76,27 @@ interface CentreTile {
 
 type Tile = ShapeTile | CentreTile;
 
+type State = "queued" | "loading" | "ready" | "error";
+
+/** Something to fetch: a tile (`key`) or one large polygon (`id`). */
 interface Entry {
-  key: string;
-  state: "loading" | "ready" | "error";
+  state: State;
   tile?: Tile;
+  tries: number;
+  /** set while loading; batched large polygons share one */
+  ac?: AbortController;
+}
+
+interface TileEntry extends Entry {
+  key: string;
   used: number;
+  /** large polygons left out of the tile */
+  large: number[];
+}
+
+interface LargeEntry extends Entry {
+  id: number;
+  vertices: number;
 }
 
 /** Polygons of one group, merged: rings drawn as outlines share the vertex buffer. */
@@ -109,18 +140,30 @@ function closedRings(r: GroupPaths): GroupPaths {
   return { group: r.group, positions, starts, objectIds: r.objectIds, count: r.count };
 }
 
-function parse(buf: Uint8Array): Tile {
+/** A tile, and the [id, vertices] of the large polygons left out of it. */
+function parse(buf: Uint8Array): { tile: Tile; omitted: [number, number][] } {
   const t = tableFromIPC(buf);
   const schema = t.schema.metadata.get("schema");
   const ids = t.getChild("object_id")!.toArray() as BigInt64Array;
   const groups = t.getChild("group")!.toArray() as Uint16Array;
-  if (schema === "polygon-tile")
-    return { kind: "shapes", n: t.numRows, ids, groups, coords: listColumn<Float32Array>(t, "coords"),
-             holes: listColumn<Uint32Array>(t, "holes"), tris: listColumn<Uint32Array>(t, "triangles") };
+  if (schema === "polygon-tile" || schema === "polygon-set")
+    return { tile: { kind: "shapes", n: t.numRows, ids, groups, coords: listColumn<Float32Array>(t, "coords"),
+                     holes: listColumn<Uint32Array>(t, "holes"), tris: listColumn<Uint32Array>(t, "triangles") },
+             omitted: JSON.parse(t.schema.metadata.get("omitted") ?? "[]") };
   if (schema === "centroid-tile")
-    return { kind: "centres", n: t.numRows, ids, groups, x: t.getChild("x")!.toArray() as Float32Array,
-             y: t.getChild("y")!.toArray() as Float32Array };
+    return { tile: { kind: "centres", n: t.numRows, ids, groups, x: t.getChild("x")!.toArray() as Float32Array,
+                     y: t.getChild("y")!.toArray() as Float32Array }, omitted: [] };
   throw new Error(`unexpected tile schema ${schema}`);
+}
+
+const NO_TILE: CentreTile = { kind: "centres", n: 0, ids: new BigInt64Array(0), groups: new Uint16Array(0),
+                              x: new Float32Array(0), y: new Float32Array(0) };
+
+/** One polygon of a shape tile, as a tile (sharing its buffers). */
+function row(t: ShapeTile, j: number): ShapeTile {
+  const one = <T,>(c: { offsets: Int32Array; values: T }) => ({ offsets: c.offsets.subarray(j, j + 2), values: c.values });
+  return { kind: "shapes", n: 1, ids: t.ids.subarray(j, j + 1), groups: t.groups.subarray(j, j + 1),
+           coords: one(t.coords), holes: one(t.holes), tris: one(t.tris) };
 }
 
 /** Bounding boxes of a shape tile's polygons (exterior rings). */
@@ -151,15 +194,15 @@ export class PolygonSource implements AnnSource {
   onChange?: () => void;
   /** for measurements */
   stats = { tiles: 0, polygons: 0, shapes: 0, centres: 0, rebuildMs: 0, rebuilds: 0, pending: 0 };
-  private entries = new Map<string, Entry>();
+  private entries = new Map<string, TileEntry>();
+  /** large polygons by object id, kept while a cached tile lists them */
+  private large = new Map<number, LargeEntry>();
   private needed: string[] = [];
   private neededKey = "";
   /** current bbox-area cutoff, level-0 px^2 */
   private cutoff = 0;
-  private queue: string[] = [];
-  private inflight = 0;
-  private ac = new AbortController();
   private clock = 0;
+  private destroyed = false;
   private scheduled = false;
   private shapes: GroupShapes[] = [];
   private centres: PointBuffers | null = null;
@@ -168,7 +211,9 @@ export class PolygonSource implements AnnSource {
   private hidden: ReadonlySet<number> = new Set();
   private hiddenVersion = 0;
 
-  constructor(readonly info: LayerInfo) {}
+  constructor(readonly info: LayerInfo, private requests: RequestQueue = annotationQueue) {
+    requests.add(this);
+  }
 
   setHidden(ids: ReadonlySet<number>, version: number) {
     if (version === this.hiddenVersion) return;
@@ -204,60 +249,137 @@ export class PolygonSource implements AnnSource {
         for (const q of queries) want.push([`${grid}/${c}/${r}${q}`, (c - cc) ** 2 + (r - rc) ** 2]);
     want.sort((a, b) => a[1] - b[1]);
     this.needed = want.map(([k]) => k);
-    const t = ++this.clock;
+    const t = ++this.clock, keep = new Set(this.needed);
     for (const k of this.needed) {
       const e = this.entries.get(k);
-      if (e) e.used = t;
+      if (!e) this.entries.set(k, { key: k, state: "queued", used: t, large: [], tries: 0 });
       else {
-        this.entries.set(k, { key: k, state: "loading", used: t });
-        this.queue.push(k);
+        // given up on earlier, back in view: try again
+        if (e.state === "error" && e.used < t - 1) this.retry(e);
+        e.used = t;
       }
     }
-    // queued tiles no longer in view are dropped (they fetch again if needed)
-    const want2 = new Set(this.needed);
-    this.queue = this.queue.filter((k) => {
-      if (want2.has(k)) return true;
-      this.entries.delete(k);
-      return false;
-    });
-    this.queue.sort((a, b) => this.needed.indexOf(a) - this.needed.indexOf(b));
-    this.evict(want2);
-    this.pump();
+    // tiles no longer in view are not fetched, or their request is aborted (they are asked for again if needed)
+    for (const [k, e] of this.entries)
+      if (!keep.has(k) && (e.state === "queued" || e.state === "loading")) {
+        this.entries.delete(k);
+        e.ac?.abort();
+      }
+    this.evict(keep);
+    this.dropLarge();
+    this.requests.pump();
+    this.count();
     this.schedule();
   }
 
   private evict(keep: Set<string>) {
     if (this.entries.size <= MAX_CACHED) return;
-    const old = [...this.entries.values()].filter((e) => e.state !== "loading" && !keep.has(e.key))
-      .sort((a, b) => a.used - b.used);
+    const old = [...this.entries.values()].filter((e) => !keep.has(e.key)).sort((a, b) => a.used - b.used);
     for (const e of old.slice(0, this.entries.size - MAX_CACHED)) this.entries.delete(e.key);
   }
 
-  private pump() {
-    while (this.inflight < MAX_INFLIGHT && this.queue.length) {
-      const key = this.queue.shift()!;
-      this.inflight++;
-      fetch(`api/v1/layers/${encodeURIComponent(this.info.id)}/tiles/${key}`, { headers: authHeaders, signal: this.ac.signal })
-        .then(async (r) => {
-          const e = this.entries.get(key);
-          if (!e) return;
-          if (r.status === 404) e.tile = { kind: "centres", n: 0, ids: new BigInt64Array(0), groups: new Uint16Array(0),
-                                           x: new Float32Array(0), y: new Float32Array(0) };
-          else if (!r.ok) throw new Error(`${r.status}`);
-          else e.tile = parse(new Uint8Array(await r.arrayBuffer()));
-          e.state = "ready";
-        })
-        .catch(() => {
-          const e = this.entries.get(key);
-          if (e) e.state = "error";
-        })
-        .finally(() => {
-          this.inflight--;
-          this.pump();
-          if (this.needed.includes(key)) this.schedule();
-        });
+  /** Large polygons listed by the tiles in view, nearest tiles first. */
+  private neededLarge(): LargeEntry[] {
+    const ids = new Set(this.needed.flatMap((k) => this.entries.get(k)?.large ?? []));
+    return [...ids].map((id) => this.large.get(id)!);
+  }
+
+  /** Stop fetching large polygons not in view, and forget those no cached tile lists. */
+  private dropLarge() {
+    const need = new Set(this.neededLarge());
+    // a batch is aborted when none of its polygons is needed
+    const busy = new Set([...need].map((e) => e.ac).filter(Boolean));
+    for (const e of this.large.values())
+      if (e.state === "loading" && !busy.has(e.ac)) {
+        e.ac!.abort();
+        this.requeue(e);
+      } else if (e.state === "error" && e.tries >= MAX_TRIES && need.has(e)) this.retry(e);
+    const listed = new Set([...this.entries.values()].flatMap((e) => e.large));
+    for (const id of this.large.keys()) if (!listed.has(id)) this.large.delete(id);
+  }
+
+  private requeue(e: Entry) {
+    e.state = "queued";
+    e.ac = undefined;
+  }
+
+  private retry(e: Entry) {
+    e.tries = 0;
+    this.requeue(e);
+  }
+
+  /** The most wanted request: tiles from the centre outward, then large polygons (called by the queue). */
+  next(): Promise<void> | null {
+    if (this.destroyed) return null;
+    for (const k of this.needed) {
+      const e = this.entries.get(k);
+      if (e?.state !== "queued") continue;
+      const url = `tiles/${k}${k.includes("max_area") ? "" : `${k.includes("?") ? "&" : "?"}max_vertices=${MAX_TILE_VERTICES}`}`;
+      return this.fetch([e], url, (r) => {
+        e.tile = r?.tile ?? NO_TILE;
+        for (const [id, vertices] of r?.omitted ?? []) {
+          e.large.push(id);
+          if (!this.large.has(id)) this.large.set(id, { id, vertices, state: "queued", tries: 0 });
+        }
+      });
     }
-    this.stats.pending = this.queue.length + this.inflight;
+    const batch: LargeEntry[] = [];
+    let n = 0;
+    for (const e of this.neededLarge()) {
+      if (e.state !== "queued") continue;
+      if (batch.length && n + e.vertices > BATCH_VERTICES) continue;
+      batch.push(e);
+      n += e.vertices;
+      if (batch.length === BATCH_IDS) break;
+    }
+    if (!batch.length) return null;
+    return this.fetch(batch, `polygons?ids=${batch.map((e) => e.id).join(",")}`, (r) => {
+      const t = r?.tile.kind === "shapes" ? r.tile : null;
+      const at = new Map(Array.from({ length: t?.n ?? 0 }, (_, j) => [Number(t!.ids[j]), j]));
+      for (const e of batch) e.tile = at.has(e.id) ? row(t!, at.get(e.id)!) : NO_TILE;
+    });
+  }
+
+  /** Fetch what `batch` waits for; `done` gets it parsed (null: 404) and fills in the tiles. */
+  private async fetch(batch: Entry[], url: string, done: (r: ReturnType<typeof parse> | null) => void): Promise<void> {
+    const ac = new AbortController();
+    for (const e of batch) {
+      e.state = "loading";
+      e.ac = ac;
+      e.tries++;
+    }
+    try {
+      const r = await fetch(`api/v1/layers/${encodeURIComponent(this.info.id)}/${url}`, { headers: authHeaders, signal: ac.signal });
+      if (!r.ok && r.status !== 404) throw new Error(`${r.status}`);
+      const got = r.status === 404 ? null : parse(new Uint8Array(await r.arrayBuffer()));
+      if (ac.signal.aborted) return;
+      done(got);
+      for (const e of batch) {
+        e.state = "ready";
+        e.ac = undefined;
+      }
+      this.schedule();
+    } catch {
+      if (ac.signal.aborted) return; // no longer wanted: whoever aborted it updated the entries
+      for (const e of batch) {
+        e.state = "error";
+        e.ac = undefined;
+      }
+      const again = batch.filter((e) => e.tries < MAX_TRIES);
+      if (again.length)
+        setTimeout(() => {
+          for (const e of again) if (e.state === "error") this.requeue(e);
+          this.requests.pump();
+          this.count();
+        }, RETRY_MS * 2 ** (Math.max(...again.map((e) => e.tries)) - 1));
+    } finally {
+      this.count();
+    }
+  }
+
+  private count() {
+    const open = (e?: Entry) => e?.state === "queued" || e?.state === "loading" || (e?.state === "error" && e.tries < MAX_TRIES);
+    this.stats.pending = this.needed.filter((k) => open(this.entries.get(k))).length + this.neededLarge().filter(open).length;
   }
 
   /** Rebuild at most once per frame, however many tiles arrive. */
@@ -275,7 +397,7 @@ export class PolygonSource implements AnnSource {
     // nothing of the new set yet: keep drawing the old one
     if (!tiles.length && this.drawn) return;
     const t0 = performance.now();
-    const shapeTiles = tiles.filter((t): t is ShapeTile => t.kind === "shapes");
+    const shapeTiles = [...tiles, ...this.neededLarge().map((e) => e.tile)].filter((t): t is ShapeTile => t?.kind === "shapes");
     const small: CentreTile[] = [];
     this.shapes = this.mergeShapes(shapeTiles, this.cutoff, small);
     this.centres = this.mergeCentres([...tiles.filter((t): t is CentreTile => t.kind === "centres"), ...small]);
@@ -286,7 +408,7 @@ export class PolygonSource implements AnnSource {
     this.stats.tiles = tiles.length;
     this.stats.rebuildMs = performance.now() - t0;
     this.stats.rebuilds++;
-    this.stats.pending = this.queue.length + this.inflight;
+    this.count();
     this.onChange?.();
   }
 
@@ -435,6 +557,8 @@ export class PolygonSource implements AnnSource {
   }
 
   destroy() {
-    this.ac.abort();
+    this.destroyed = true;
+    this.requests.remove(this);
+    for (const e of [...this.entries.values(), ...this.large.values()]) e.ac?.abort();
   }
 }

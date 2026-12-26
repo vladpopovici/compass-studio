@@ -301,8 +301,43 @@ export interface paths {
          *     overlap. Above `polygon_max_level` clients should scale `min_area`
          *     with the level (for example a fixed on-screen size), so that tiles
          *     stay small. Giving both is a 400.
+         *
+         *     Since 1.8.0 (capability `tiles.max_vertices`) `max_vertices` leaves
+         *     polygons with more vertices out of a polygon tile. The payload is then
+         *     `polygon-tile` v2, whose metadata key `omitted` lists them as
+         *     `[[object id, vertices], ...]` (JSON; empty if none). The server may
+         *     count vertices from the stored size, so the count is approximate and
+         *     the list decides. Clients fetch the omitted polygons once with
+         *     `GET /layers/{layer_id}/polygons`, however many tiles they meet. It
+         *     has no effect on centroid tiles.
          */
         get: operations["getLayerTile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/layers/{layer_id}/polygons": {
+        parameters: {
+            query: {
+                /** @description Comma-separated object ids, 1 to 1000. */
+                ids: components["parameters"]["Ids"];
+            };
+            header?: never;
+            path: {
+                layer_id: components["parameters"]["LayerId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Polygons by id, triangulated (those omitted from tiles)
+         * @description Since 1.8.0. Arrow `polygon-set` v1: the columns of `polygon-tile`, in
+         *     object-id order. Ids that are not polygons of the layer are left out.
+         */
+        get: operations["getPolygons"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1170,6 +1205,7 @@ export interface operations {
             query?: {
                 min_area?: number;
                 max_area?: number;
+                max_vertices?: number;
             };
             header?: never;
             path: {
@@ -1191,6 +1227,34 @@ export interface operations {
                     "application/vnd.apache.arrow.stream": string;
                 };
             };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getPolygons: {
+        parameters: {
+            query: {
+                /** @description Comma-separated object ids, 1 to 1000. */
+                ids: components["parameters"]["Ids"];
+            };
+            header?: never;
+            path: {
+                layer_id: components["parameters"]["LayerId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Polygons */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/vnd.apache.arrow.stream": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
         };
     };
