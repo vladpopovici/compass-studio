@@ -1,6 +1,6 @@
 [project]
 name = "compass-studio"
-version = "0.1.0"
+version = "0.5.0"
 description = "Browser-based viewer and editor for COMPASS whole-slide images and annotations (local server with the built client)"
 license = "MIT"
 license-files = ["LICENSE"]

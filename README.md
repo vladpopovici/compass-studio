@@ -27,7 +27,7 @@ WebGL2.
 
 From a wheel (no Node.js needed):
 
-    uv tool install compass_studio-0.1.0-py3-none-any.whl
+    uv tool install compass_studio-0.5.0-py3-none-any.whl
 
 ## Run
 
