@@ -5,6 +5,8 @@ annotations. A local Python server reads the slides (Zarr v3 pyramids),
 label maps and annotation stores (SQLite); the browser shows them with
 deck.gl and talks only to that server, over a documented HTTP contract.
 
+![The viewer: a slide faded to 35 % opacity, with one group of nuclei shown over it](graphical-summary.png)
+
 - Pan and zoom through slides of up to about 200,000 x 200,000 px, RGB or
   multichannel (uint8 or uint16, per-channel colour and contrast).
 - Label maps over the slide, with per-class colours and toggles.
