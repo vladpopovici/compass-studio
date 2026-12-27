@@ -22,7 +22,7 @@ and editing them.
 The wheel (`compass_studio-VERSION-py3-none-any.whl`) holds the server and
 the built browser client:
 
-    uv tool install compass_studio-0.5.0-py3-none-any.whl
+    uv tool install compass_studio-0.5.1-py3-none-any.whl
 
 This puts `compass-studio` (and the test-data tools of section 8) on the
 `PATH` (`~/.local/bin`; `uv tool update-shell` adds it if needed). To
@@ -67,7 +67,7 @@ browser. Other ways to say what to serve:
 The server prints one line per image, label map and store, then a URL such
 as
 
-    CompassStudio 0.5.0 on http://127.0.0.1:8765/#token=O2Oov9Z3...
+    CompassStudio 0.5.1 on http://127.0.0.1:8765/#token=O2Oov9Z3...
 
 Without `--open`, open that URL yourself. The part after `#token=` is the
 session key; without it the viewer shows "Session token missing or
