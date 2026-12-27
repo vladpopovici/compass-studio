@@ -5,6 +5,9 @@ annotations. A local Python server reads the slides (Zarr v3 pyramids),
 label maps and annotation stores (SQLite); the browser shows them with
 deck.gl and talks only to that server, over a documented HTTP contract.
 
+**Maintenance mode** since 2026-12-27: this version gets fixes only. New features
+go into the native version, `compass-studio-v2`.
+
 ![The viewer: a slide faded to 35 % opacity, with one group of nuclei shown over it](graphical-summary.png)
 
 - Pan and zoom through slides of up to about 200,000 x 200,000 px, RGB or

@@ -113,31 +113,40 @@ def saved_revision(conn: sqlite3.Connection, layer_id: int) -> int:
     return row[0] if row else 0
 
 
-def _op_layer(conn: sqlite3.Connection, op: dict) -> int | None:
-    """Layer an operation acts on (None: unknown, e.g. an object deleted since)."""
-    gid = op.get("group_id")
-    if gid is None and op.get("object_id") is not None:
-        row = conn.execute("SELECT MIN(group_id) FROM object_groups WHERE object_id = ?", (op["object_id"],)).fetchone()
-        gid = row[0] if row else None
-    if gid is None:
-        return None
-    row = conn.execute("SELECT layer_id FROM groups WHERE group_id = ?", (gid,)).fetchone()
+def _object_layer(conn: sqlite3.Connection, object_id: int) -> int | None:
+    """Layer of an object (None: it does not exist now)."""
+    row = conn.execute("SELECT g.layer_id FROM object_groups og JOIN groups g USING (group_id) "
+                       "WHERE og.object_id = ? LIMIT 1", (object_id,)).fetchone()
     return row[0] if row else None
 
 
 def unsaved_entries(conn: sqlite3.Connection, layer_id: int) -> list[tuple[int, list[dict]]]:
     """(revision, inverse ops on this layer) of the batches after the layer's save
     point that changed it, oldest first. An op counts for the layer when it or its
-    inverse names one of the layer's groups or objects."""
-    out = []
+    inverse names one of the layer's groups or objects, also objects deleted since."""
+    batches = []
     for rev, ops, inv in conn.execute("SELECT revision, ops, inverse FROM cs_oplog WHERE revision > ? "
                                       "ORDER BY revision", (saved_revision(conn, layer_id),)):
-        ops, inv = json.loads(ops), json.loads(inv)
-        if not inv:
-            continue  # structural (fork_layer, create_layer, save_layer)
-        n = len(ops)
-        mine = [inv[n - 1 - i] for i, op in enumerate(ops)
-                if layer_id in (_op_layer(conn, op), _op_layer(conn, inv[n - 1 - i]))]
+        inv = json.loads(inv)
+        if inv:  # else structural (fork_layer, create_layer, save_layer)
+            batches.append((rev, list(zip(json.loads(ops), reversed(inv), strict=True))))
+    group_layer = dict(conn.execute("SELECT group_id, layer_id FROM groups"))
+    # an object never changes its layer; the op that deleted or created one names its group
+    object_layer = {op["object_id"]: group_layer.get(op["group_id"])
+                    for _, pairs in batches for pair in pairs for op in pair
+                    if op.get("object_id") is not None and op.get("group_id") is not None}
+
+    def layer_of(op: dict) -> int | None:
+        if op.get("group_id") is not None:
+            return group_layer.get(op["group_id"])
+        oid = op.get("object_id")
+        if oid is not None and oid not in object_layer:
+            object_layer[oid] = _object_layer(conn, oid)
+        return object_layer.get(oid)
+
+    out = []
+    for rev, pairs in batches:
+        mine = [inv for op, inv in pairs if layer_id in (layer_of(op), layer_of(inv))]
         if mine:
             out.append((rev, mine[::-1]))  # inverse order, as logged
     return out

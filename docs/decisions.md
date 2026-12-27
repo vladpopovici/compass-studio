@@ -2,7 +2,7 @@
 
 CompassStudio is a browser-based viewer and editor for COMPASS-format slides and annotations.
 
-Status: spikes S1 to S6 done, contract v1 frozen and milestones 3 to 9 done (2026-11-17); faster annotations, stage 1 (2026-12-26, D6); images open with no annotations shown, image opacity (2026-12-27, D6, D9). First entry 2026-11-12. Name chosen 2026-11-12. License: MIT (2026-11-17). Several details are open (see section 8).
+Status: spikes S1 to S6 done, contract v1 frozen and milestones 3 to 9 done (2026-11-17); faster annotations, stage 1 (2026-12-26, D6); images open with no annotations shown, image opacity (2026-12-27, D6, D9). Maintenance mode since 2026-12-27, chosen by the owner: fixes only; new features go into the native version, `compass-studio-v2`, which keeps its own log. First entry 2026-11-12. Name chosen 2026-11-12. License: MIT (2026-11-17). Several details are open (see section 8).
 
 This document records what was decided, why, and which alternatives were
 rejected, so that settled questions are not reopened without new evidence.
@@ -671,6 +671,12 @@ frozen schema document is needed from the COMPASS side (section 8).
   is slow is not yet identified, so the 100 ms budget holds at the median
   but not always); check-out 2 to 7 ms; a 30-region fork under 1 s, 300k
   points about 2 s.
+- **Fix, 2026-12-27**: "Discard edits" skipped the changes made to an object
+  before it was deleted, because the layer of an operation was looked up
+  in the objects that exist now. The object came back with its changed
+  shape and attributes, and the count of unsaved edits was too low. The layer
+  now also comes from the groups named in the log. Layers discarded
+  before the fix are not repaired; the log still has the earlier shapes.
 - **Editing library**: `@deck.gl-community/editable-layers` (successor of
   nebula.gl). Its repository is flagged semi-maintained and it does not support
   deck.gl's WebGPU path, which is acceptable under D5. Verified by S5

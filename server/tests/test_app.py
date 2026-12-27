@@ -169,6 +169,40 @@ def test_save_and_discard(client):
     assert client.post("/api/v1/layers/synth:2/save").status_code == 400
 
 
+def test_discard_restores_objects_changed_then_deleted(client):
+    pt = lambda x: {"type": "Point", "coordinates": [x, 10.0]}
+    lay = client.post("/api/v1/stores/synth/layers", json={"name": "changed then deleted", "groups": ["a", "b"]}).json()
+    lid, g = lay["id"], [x["id"] for x in lay["groups"]]
+    rev = lambda: client.get("/api/v1/stores/synth/revision").json()["revision"]
+
+    def commit(*ops):
+        r = client.post("/api/v1/stores/synth/commit", json={"base_revision": rev(), "ops": list(ops)})
+        assert r.status_code == 200, r.text
+        return r.json()["created"]
+
+    a, b = commit({"op": "create", "group_id": g[0], "geometry": pt(1), "values": {"v": 1.0}},
+                  {"op": "create", "group_id": g[0], "geometry": pt(2)})
+    read = lambda: [client.get(f"/api/v1/layers/{lid}/features?ids={a},{b}").json()["features"],
+                    client.get(f"/api/v1/layers/{lid}/objects?ids={a},{b}").json()["objects"]]
+    client.post(f"/api/v1/layers/{lid}/save")
+    saved = read()
+    commit({"op": "update_geometry", "object_id": a, "geometry": pt(5)})
+    commit({"op": "update_attributes", "object_id": a, "values": {"v": 7.0}})
+    commit({"op": "delete", "object_id": a})
+    # changed and deleted in one batch
+    commit({"op": "update_geometry", "object_id": b, "geometry": pt(6)}, {"op": "delete", "object_id": b})
+    # created since, changed and deleted: nothing of it comes back
+    c, = commit({"op": "create", "group_id": g[1], "geometry": pt(3)})
+    commit({"op": "update_geometry", "object_id": c, "geometry": pt(4)})
+    commit({"op": "delete", "object_id": c})
+    assert client.get(f"/api/v1/layers/{lid}").json()["unsaved"] == 7
+    r = client.post(f"/api/v1/layers/{lid}/discard", json={})
+    assert r.status_code == 200 and len(r.json()["reverted"]) == 7
+    assert read() == saved
+    info = client.get(f"/api/v1/layers/{lid}").json()
+    assert info["unsaved"] == 0 and info["counts"] == {"point": 2}
+
+
 def test_duplicate_layer_names(client):
     r = client.post("/api/v1/stores/synth/layers", json={"name": "dup", "groups": ["a"]})
     assert r.status_code == 201
