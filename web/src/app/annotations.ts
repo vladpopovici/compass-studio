@@ -1,9 +1,10 @@
 // Annotation stores and layers of the current image, their sources (points
-// and polylines fetched whole, polygons by tile) and the attributes of
+// and polylines fetched whole, polygons by tile; nothing before the layer is
+// first shown, and every layer starts hidden) and the attributes of
 // selected objects (fetched lazily, cached per session).
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getJSON, type LayerInfo, type Schemas } from "@/api";
-import { DEFAULT_ANN_STYLE, type AnnSource, type AnnStyle, type ObjectPick } from "@/viewer/annstyle";
+import { INITIAL_ANN_STYLE, type AnnSource, type AnnStyle, type ObjectPick } from "@/viewer/annstyle";
 import { LineSource } from "@/viewer/lines";
 import { PointSource } from "@/viewer/points";
 import { PolygonSource } from "@/viewer/polygons";
@@ -27,24 +28,14 @@ export function useAnnotations(imageId: string | null) {
   const current = useRef<{ imageId: string; ac: AbortController } | null>(null);
 
   /** Sources for a layer's object types (new ones only: a type can appear after edits). */
-  const ensureSources = useCallback((l: LayerInfo, ac: AbortController) => {
+  const ensureSources = useCallback((l: LayerInfo) => {
     const made = sources.current;
     const s = made.get(l.id) ?? {};
     made.set(l.id, s);
     if (l.counts.polygon && !s.polygons) s.polygons = new PolygonSource(l);
     s.polygons?.setOverview(l.overview ?? null);
-    const whole: ["points" | "lines", PointSource | LineSource][] = [];
-    if (l.counts.point && !s.points) whole.push(["points", (s.points = new PointSource(l))]);
-    if (l.counts.polyline && !s.lines) whole.push(["lines", (s.lines = new LineSource(l))]);
-    for (const [kind, src] of whole) {
-      const key = `${l.id}|${kind}`;
-      setLoads((o) => ({ ...o, [key]: { state: "loading" } }));
-      src.load(ac.signal).then(
-        () => setLoads((o) => ({ ...o, [key]: { state: "ready", count: src.count, groupCounts: src.groupCounts() } })),
-        (e: Error) => {
-          if (!ac.signal.aborted) setLoads((o) => ({ ...o, [key]: { state: "error", message: e.message } }));
-        });
-    }
+    if (l.counts.point) s.points ??= new PointSource(l);
+    if (l.counts.polyline) s.lines ??= new LineSource(l);
   }, []);
 
   /** Stores and layers of an image, with sources for new layers. */
@@ -53,7 +44,7 @@ export function useAnnotations(imageId: string | null) {
     if (ac.signal.aborted) return null;
     const ls = (await Promise.all(mine.map((s) => getJSON<LayerInfo[]>(`layers?store=${encodeURIComponent(s.id)}`)))).flat();
     if (ac.signal.aborted) return null;
-    for (const l of ls) ensureSources(l, ac);
+    for (const l of ls) ensureSources(l);
     setStores(mine);
     setLayers(ls);
     return ls;
@@ -64,6 +55,8 @@ export function useAnnotations(imageId: string | null) {
     setLayers([]);
     setLoads({});
     setError(null);
+    // every opening starts with nothing shown; colours, sizes and opacities are kept
+    setStyles((o) => Object.fromEntries(Object.entries(o).map(([id, s]) => [id, { ...s, visible: false, hidden: [] }])));
     sources.current = new Map();
     current.current = null;
     if (!imageId) return;
@@ -106,9 +99,32 @@ export function useAnnotations(imageId: string | null) {
     return layers.filter((l) => !copied.has(l.id));
   }, [layers]);
   const layerStates: LayerState[] = useMemo(() => listed.map((info) => ({
-    info, style: styles[info.id] ?? DEFAULT_ANN_STYLE,
+    info, style: styles[info.id] ?? INITIAL_ANN_STYLE,
     points: loads[`${info.id}|points`] ?? null, lines: loads[`${info.id}|lines`] ?? null,
   })), [listed, styles, loads]);
+  // points and polylines are fetched whole, when their layer is first shown
+  const started = useRef(new WeakSet<PointSource | LineSource>());
+  useEffect(() => {
+    const signal = current.current?.ac.signal;
+    if (!signal) return;
+    for (const { info, style } of layerStates) {
+      if (!style.visible) continue;
+      for (const kind of ["points", "lines"] as const) {
+        const src = sources.current.get(info.id)?.[kind];
+        if (!src || started.current.has(src)) continue;
+        started.current.add(src);
+        const key = `${info.id}|${kind}`;
+        setLoads((o) => ({ ...o, [key]: { state: "loading" } }));
+        src.load(signal).then(
+          () => {
+            if (!signal.aborted) setLoads((o) => ({ ...o, [key]: { state: "ready", count: src.count, groupCounts: src.groupCounts() } }));
+          },
+          (e: Error) => {
+            if (!signal.aborted) setLoads((o) => ({ ...o, [key]: { state: "error", message: e.message } }));
+          });
+      }
+    }
+  }, [layerStates]);
   /** sources to draw with their styles, bottom first: polygons, then lines, then points of every layer */
   const drawn = useMemo(() => {
     const out: { source: AnnSource; style: AnnStyle }[] = [];

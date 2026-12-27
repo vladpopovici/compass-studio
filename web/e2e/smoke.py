@@ -5,7 +5,9 @@
 Needs a running server with ``--web ../web/dist`` and at least two images.
 Checks: tiles load, keyboard zoom/fit/1:1, mouse drag and wheel, cursor
 coordinates, the view kept in the URL across a reload, image switching, the
-error shown without a token, and no console errors. If the first image has
+error shown without a token, and no console errors. An image opens with no
+annotation layer shown or fetched, groups are turned on one by one, and the
+image opacity slider fades the image only. If the first image has
 label maps: the panel, label values under the cursor, `l` and class toggles.
 If it has a point layer with at least 1000 points: hover, click selection
 and the inspector's attributes, Shift+click, Esc, and group toggles. If it
@@ -94,6 +96,69 @@ async def hover_point(ff, avoid: str = "", prefix: str = "") -> tuple[int, int, 
                 if t and t != avoid and t.startswith(prefix):
                     return x, y, t
     return None
+
+
+ANN_REQUESTS = ("performance.getEntriesByType('resource').filter(r => /\\/layers\\/[^/]+\\/(points|lines|tiles|polygons|overview)/"
+                ".test(r.name)).length")
+TICKED = "[...document.querySelectorAll('[data-layer] input[aria-label^=\"Show group\"]')].filter(b => b.checked).length"
+
+
+async def check_nothing_shown(ff, check):
+    """Opening an image shows and fetches no annotations; groups are turned on one by one."""
+    if not await ff.eval("!!document.querySelector('[data-layer] input[aria-label^=\"Show group\"]')"):
+        print("SKIP opening with nothing shown (no annotation layer with groups)")
+        return
+    got = [await ff.eval(e) for e in (TICKED, "document.querySelectorAll('button[aria-label=\"Hide layer\"]').length", ANN_REQUESTS)]
+    check(got == [0, 0, 0], f"an image opens with no layer shown and nothing fetched for them (groups, layers, requests: {got})")
+    card = ("[...document.querySelectorAll('[data-layer]')].filter(c => c.querySelector('[aria-label^=\"Show group\"]'))"
+            ".sort((a, b) => b.querySelectorAll('[aria-label^=\"Show group\"]').length - a.querySelectorAll('[aria-label^=\"Show group\"]').length)[0]")
+    box = f"{card}.querySelector('[aria-label^=\"Show group\"]')"
+    layer = await ff.eval(f"{card}.dataset.layer")
+    await ff.eval(f"{box}.click(), 1")
+    await asyncio.sleep(0.5)
+    await ff.wait_for(f"{ANN_REQUESTS} > 0 && !document.querySelector('[aria-label=\"Loading\"]')", 120)
+    others = await ff.eval(f"{ANN_REQUESTS} - performance.getEntriesByType('resource')"
+                           f".filter(r => r.name.includes('/layers/' + encodeURIComponent('{layer}') + '/')).length")
+    check(await ff.eval(TICKED) == 1 and others == 0, f"turning on a group shows it alone and fetches only its layer ({others} other requests)")
+    await ff.eval(f"{box}.click(), 1")
+    await asyncio.sleep(0.3)
+    check(await ff.eval(f"{TICKED} + document.querySelectorAll('button[aria-label=\"Hide layer\"]').length") == 0,
+          "turning off the last group hides the layer")
+
+
+async def check_image_opacity(ff, check, shots):
+    """The image fades to the canvas colour; the full opacity button brings it back."""
+    import tempfile
+
+    from PIL import Image, ImageChops, ImageStat
+
+    async def shot():
+        await ff.mouse([{"type": "pointerMove", "x": 700, "y": 8}])
+        await asyncio.sleep(0.5)
+        with tempfile.TemporaryDirectory() as d:
+            await ff.screenshot(pathlib.Path(d) / "s.png")
+            im = Image.open(pathlib.Path(d) / "s.png").convert("RGB")
+        x, y, w, h = await ff.eval("(() => { const r = window.__cs.viewer.deck.getCanvas().getBoundingClientRect();"
+                                   " return [r.left, r.top, r.width, r.height].map(Math.round); })()")
+        return im.crop((x + w // 4, y + h // 4, x + 3 * w // 4, y + 3 * h // 4))
+
+    slider = "document.querySelector('[aria-label=\"Image opacity\"]')"
+    n = "performance.getEntriesByType('resource').filter(r => /\\/images\\//.test(r.name)).length"
+    full, requests = await shot(), await ff.eval(n)
+    shown = {}
+    for v in (0.5, 0):
+        await ff.eval(f"{SET_RANGE}({slider}, {v})")
+        shown[v] = await shot()
+        if shots and v:
+            await ff.screenshot(shots / "1b-faded.png")
+    canvas = shown[0].getpixel((0, 0))
+    half = Image.blend(Image.new("RGB", full.size, canvas), full, 0.5)
+    off = max(ImageStat.Stat(ImageChops.difference(half, shown[0.5])).mean)
+    check(all(a == b for a, b in shown[0].getextrema()), f"at 0 % only the canvas is left {canvas}")
+    check(off < 1.5, f"at 50 % the image is half way to it (mean difference {off:.2f} of 255)")
+    await ff.eval("document.querySelector('[aria-label=\"Image at full opacity\"]').click(), 1")
+    back = ImageChops.difference(full, await shot()).getbbox()
+    check(back is None and await ff.eval(n) == requests, "back to 100 % the image is as before, with no tile fetched again")
 
 
 async def check_points(ff, check, shots):
@@ -794,6 +859,17 @@ async def check_editing(ff, check, shots, base, token, image):
         await ff.screenshot(shots / "9-tools.png")
     await ff.key(ESC)
 
+    # drawing into a hidden layer turns on the group drawn into
+    await ff.eval("[...document.querySelectorAll('[data-layer]')].find(c => c.dataset.layer === window.__cs.edit.target.layerId)"
+                  ".querySelector('button[aria-label=\"Hide layer\"]').click(), 1")
+    await ff.key("x")
+    await click_at(ff, cx + 200, cy - 150)
+    await settle_edit()
+    st = json.loads(await ff.eval("JSON.stringify((() => { const t = window.__cs.edit.target,"
+                                  " s = window.__cs.ann.layers.find(l => l.info.id === t.layerId).style; return [s.visible, s.hidden, t.group]; })())"))
+    check(st[0] and st[2] not in st[1] and len(st[1]) == 1, f"drawing into a hidden layer shows the group drawn into, alone: {st}")
+    await ff.key(ESC)
+
     # a commit by another client reaches the view through the event stream
     before = await ff.eval(overlay)
     status = await ff.eval(f"""(async () => {{
@@ -836,6 +912,7 @@ async def check_editing(ff, check, shots, base, token, image):
     if ro:
         await ff.eval(f"[...document.querySelectorAll('[data-layer]')].filter(c => c.dataset.layer !== '{ro}')"
                       ".forEach(c => c.querySelector('button[aria-label=\"Hide layer\"]')?.click()), 1")
+        await ff.eval(card(ro, "querySelector('button[aria-label=\"Show layer\"]')?.click()") + ", 1")
         inside = await inside_of(ro)
         ro_name = await ff.eval(f"window.__cs.ann.layers.find(l => l.info.id === '{ro}').info.name")
         n_ro = await ff.eval(f"window.__cs.ann.sources.current.get('{ro}').polygons.stats.polygons")
@@ -988,6 +1065,11 @@ async def main() -> int:
         if a.shots:
             a.shots.mkdir(parents=True, exist_ok=True)
             await ff.screenshot(a.shots / "1-fit.png")
+
+        await check_nothing_shown(ff, check)
+        await check_image_opacity(ff, check, a.shots)
+        await click_buttons(ff, "All")  # the checks below work on what is drawn
+        await ff.wait_for("!document.querySelector('[aria-label=\"Loading\"]')", 120)
 
         tabs = await ff.eval("[...document.querySelectorAll('[role=tab]')].map(t => t.textContent).join('|')")
         most = await ff.eval(f"+({LAYER}?.dataset.points ?? 0)")

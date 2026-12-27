@@ -173,6 +173,10 @@ Keys do nothing while a text field or list has focus.
 - Zoom out, zoom level, zoom in, fit, 1:1. The zoom shows screen px per
   level-0 px and, when the slide records its objective power, the apparent
   magnification.
+- Image opacity: fades the image towards the background, so that few or
+  pale annotations stand out. Label maps and annotations keep their own
+  opacity. The picture button brings the image back to 100 %. The setting
+  stays when you switch images, and starts at 100 % when the page is loaded.
 - Sidebar and inspector buttons (right end): show or hide them (`[`, `]`).
 
 ### Status bar
@@ -303,10 +307,17 @@ not shown, and the server says so at start-up.
 
 ### The layers panel
 
+A slide opens with no annotations shown: every layer is hidden and every
+group unticked. Tick a group to show just that group, or click a layer's eye
+(or **All**) to show all of it. A layer's objects are loaded when it is first
+shown. Colours, sizes and opacities you set are kept while the page is open;
+what is shown is not: a slide opened again starts empty.
+
 In the sidebar's **Layers** tab, stores of the current slide, each with its
 layers:
 
-- Eye button: show or hide the layer.
+- Eye button: show or hide the layer. Showing it again brings back the
+  groups that were shown.
 - Object counts per type; types not drawn yet are noted.
 - A line naming the current zoom band (below).
 - Sizes and widths are in microns, drawn true to size. One size cannot
@@ -333,9 +344,10 @@ layers:
   (0: outlines only; default 30 %).
 - Opacity: the whole layer.
 - All / None: show or hide every group.
-- One row per group: checkbox (show or hide), colour swatch (click to pick
+- One row per group: checkbox (show or hide; in a hidden layer all are
+  unticked, and ticking one shows that group alone), colour swatch (click to pick
   a colour; points, fills, outlines and lines use it) and the number of
-  points and polylines.
+  points and polylines, once loaded.
 - Lock button (right of the layer name): make the layer the working layer.
 
 **Working layer.** When one layer covers another (tissue regions over the
@@ -399,8 +411,8 @@ overview by itself. With it that view takes under a second.
 - Editable layers, point layers, and layers with "Min. area" below 4 px²
   do not use it.
 
-Point and polyline layers load when a slide opens (all at once, a spinner
-shows while loading). The first load of a large layer after a server start
+Point and polyline layers load when they are first shown (all at once, a
+spinner shows while loading). The first load of a large layer after a server start
 takes a few seconds (5 million points: about 10 s); later loads come from
 the server's memory (under 1 s). Group toggles and colour changes apply at
 once. Point layers with more than 128 groups draw every group (toggles are
@@ -472,7 +484,8 @@ the point that "Discard edits" returns to.
 | Line | `n` | click the vertices; double-click or Enter finishes (the length so far is shown) |
 
 New objects go into the layer and group chosen in "Into" (a read-only
-layer is copied first, as above) and are selected when saved. "Into"
+layer is copied first, as above) and are selected when saved; if that
+group is hidden, it is shown. "Into"
 follows the selection: selecting an object sets it to that object's layer
 and group, so the next object drawn goes next to it. With a working layer
 locked (section 6), only its objects can be selected and edited, and new
@@ -605,6 +618,8 @@ Without any slide at hand:
 - **An annotation store does not appear in the Layers tab**: the start-up
   lines show which image it is on ("annotations X (on SLIDE)"); a store
   without "on" pairs with nothing.
+- **No annotations on the slide**: a slide opens with none shown; tick a
+  group or click a layer's eye in the Layers tab.
 - **A label map does not appear**: it shows only with the slide it is
   paired with (see the server's start-up lines); press `l` in case maps are
   hidden. A single-channel map that pairs with no slide is listed as an

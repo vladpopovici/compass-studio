@@ -16,7 +16,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { authHeaders, getJSON, postJSON, type LayerInfo } from "@/api";
-import { DEFAULT_ANN_STYLE, type AnnSource, type AnnStyle, type ObjectPick } from "@/viewer/annstyle";
+import { groupShown, INITIAL_ANN_STYLE, withGroup, type AnnSource, type AnnStyle, type ObjectPick } from "@/viewer/annstyle";
 import { featurePick, OverlaySource, DRAW_TOOLS, popVertex, type EditEvent, type EditFeature, type Tool } from "@/viewer/edits";
 import { clean, ellipseInBox, problem, simplifyRing, type Geometry, type Pos } from "@/viewer/geometry";
 import type { useAnnotations } from "./annotations";
@@ -454,7 +454,7 @@ export function useEditing(opts: {
         }
       }
       // the copy takes the original's style and its place in the list
-      setStyleOf((o) => ({ ...o, [made!.id]: { ...(o[info.id] ?? DEFAULT_ANN_STYLE), visible: true } }));
+      setStyleOf((o) => ({ ...o, [made!.id]: o[info.id] ?? INITIAL_ANN_STYLE }));
       const ls = await annRef.current.refresh();
       const fork = ls.find((l) => l.id === made!.id) ?? made!;
       setSelection((sel) => sel.map((p) => (p.layerId === info.id ? { ...p, layerId: fork.id } : p)));
@@ -472,11 +472,12 @@ export function useEditing(opts: {
       say(`Could not create the layer: ${r.data.detail ?? r.status}`, true);
       return null;
     }
+    setStyleOf((o) => ({ ...o, [r.data.id]: { ...INITIAL_ANN_STYLE, visible: true } }));
     await annRef.current.refresh();
     setTarget({ layerId: r.data.id, group: 0 });
     say(`Created ${r.data.name}`);
     return r.data;
-  }, [say]);
+  }, [say, setStyleOf]);
 
   // -- drawing ------------------------------------------------------------------
 
@@ -510,12 +511,17 @@ export function useEditing(opts: {
       say(`${layer.name} has no groups to draw into.`, true);
       return;
     }
+    // what is drawn stays in view: show its group if it is not
+    setStyleOf((o) => {
+      const s = o[layer.id] ?? INITIAL_ANN_STYLE;
+      return groupShown(s, group.index) ? o : { ...o, [layer.id]: withGroup(s, layer.groups, group.index, true) };
+    });
     const temp: EditFeature = { id: -Date.now(), group: group.index, geometry: g };
     setPending((p) => [...p, temp]);
     const r = await act(layer.store_id, [{ op: "create", group_id: group.id, geometry: g }]);
     setPending((p) => p.filter((f) => f !== temp));
     if (r?.created[0] !== undefined) setSelection([featurePick(layer.id, { id: r.created[0], group: group.index, geometry: g })]);
-  }, [target, ensureEditable, act, say, setSelection]);
+  }, [target, ensureEditable, act, say, setSelection, setStyleOf]);
 
   // -- modify: check-out of the selection ------------------------------------------
 

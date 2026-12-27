@@ -6,7 +6,7 @@ import { Eye, EyeOff, LoaderCircle, Lock, LockOpen } from "lucide-react";
 import type { LayerInfo, Schemas } from "@/api";
 import { Button } from "@/components/ui/button";
 import {
-  ASSUMED_MPP, bandAt, BANDS, groupColor, LINE_WIDTHS, MIN_SHAPE_AREA, POINT_SIZES, umPerScreenPx,
+  ASSUMED_MPP, bandAt, BANDS, groupColor, groupShown, LINE_WIDTHS, MIN_SHAPE_AREA, POINT_SIZES, umPerScreenPx, withGroup,
   type AnnStyle, type BandId, type Range,
 } from "@/viewer/annstyle";
 import { MAX_FILTER_GROUPS } from "@/viewer/points";
@@ -77,9 +77,8 @@ function LayerCard({ l, scale, onChange, edit, work, onWork }: {
   const locked = work === info.id;
   const has = (t: string) => (info.counts[t] ?? 0) > 0;
   const drawable = Object.keys(info.counts).some((t) => DRAWN.has(t) && has(t));
-  const hidden = new Set(style.hidden);
   const set = (patch: Partial<AnnStyle>) => onChange({ ...style, ...patch });
-  const toggle = (i: number) => set({ hidden: hidden.has(i) ? style.hidden.filter((x) => x !== i) : [...style.hidden, i] });
+  const toggle = (i: number) => onChange(withGroup(style, info.groups, i, !groupShown(style, i)));
   const other = Object.entries(info.counts).filter(([t, n]) => !DRAWN.has(t) && n > 0);
   const loads = [l.points, l.lines].filter((x): x is WholeLoad => !!x);
   const band = bandAt(scale.mpp, scale.zoom);
@@ -169,8 +168,8 @@ function LayerCard({ l, scale, onChange, edit, work, onWork }: {
             <span className="w-14 shrink-0 text-right font-mono tabular-nums">{Math.round(style.opacity * 100)} %</span>
           </label>
           <div className="mt-1 flex gap-1">
-            <Button variant="outline" onClick={() => set({ hidden: [] })}>All</Button>
-            <Button variant="outline" onClick={() => set({ hidden: info.groups.map((g) => g.index) })}>None</Button>
+            <Button variant="outline" onClick={() => set({ visible: true, hidden: [] })}>All</Button>
+            <Button variant="outline" onClick={() => set({ visible: false, hidden: [] })}>None</Button>
           </div>
           {has("point") && info.groups.length > MAX_FILTER_GROUPS && (
             <p className="px-1 text-muted-foreground">More than {MAX_FILTER_GROUPS} groups: point group toggles are off.</p>
@@ -178,12 +177,12 @@ function LayerCard({ l, scale, onChange, edit, work, onWork }: {
           <div className="mt-1 max-h-[40vh] overflow-y-auto">
             {info.groups.map((g) => (
               <div key={g.index} className="flex items-center gap-2 rounded px-1 py-0.5 hover:bg-accent">
-                <input type="checkbox" checked={!hidden.has(g.index)} onChange={() => toggle(g.index)}
+                <input type="checkbox" checked={groupShown(style, g.index)} onChange={() => toggle(g.index)}
                        className="accent-primary" aria-label={`Show group ${g.name}`} />
                 <input type="color" value={groupColor(style, g.index)} aria-label={`Colour of ${g.name}`}
                        onChange={(e) => set({ colors: { ...style.colors, [g.index]: e.target.value } })}
                        className="size-4 shrink-0 cursor-pointer rounded-sm border border-border bg-transparent p-0"
-                       style={{ opacity: hidden.has(g.index) ? 0.3 : 1 }} />
+                       style={{ opacity: groupShown(style, g.index) ? 1 : 0.3 }} />
                 <span className="flex-1 truncate" onClick={() => toggle(g.index)}>{g.name}</span>
                 {groupCounts && <span className="font-mono text-muted-foreground tabular-nums">{fmt(groupCounts[g.index])}</span>}
               </div>

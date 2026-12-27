@@ -369,6 +369,7 @@ export class PolygonSource implements AnnSource {
 
   setView(view: View, image: ImageInfo, style: AnnStyle) {
     this.lastView = [view, image, style];
+    if (!style.visible) return this.rest();
     const level = levelAt(view.zoom), pml = this.info.polygon_max_level;
     const cutoff = areaCutoff(style.minShapeArea, 2 ** view.zoom);
     if (cutoff !== this.cutoff) {
@@ -428,6 +429,20 @@ export class PolygonSource implements AnnSource {
     this.requests.pump();
     this.count();
     this.schedule();
+  }
+
+  /** Hidden: fetch nothing. What is loaded stays, for when the layer is shown again. */
+  private rest() {
+    if (!this.neededKey) return;
+    this.neededKey = "";
+    this.needed = [];
+    for (const [k, e] of this.entries)
+      if (e.state === "queued" || e.state === "loading") {
+        this.entries.delete(k);
+        e.ac?.abort();
+      }
+    this.dropLarge();
+    this.count();
   }
 
   private evict(keep: Set<string>) {

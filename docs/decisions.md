@@ -2,7 +2,7 @@
 
 CompassStudio is a browser-based viewer and editor for COMPASS-format slides and annotations.
 
-Status: spikes S1 to S6 done, contract v1 frozen and milestones 3 to 9 done (2026-11-17); faster annotations, stage 1 (2026-12-26, D6). First entry 2026-11-12. Name chosen 2026-11-12. License: MIT (2026-11-17). Several details are open (see section 8).
+Status: spikes S1 to S6 done, contract v1 frozen and milestones 3 to 9 done (2026-11-17); faster annotations, stage 1 (2026-12-26, D6); images open with no annotations shown, image opacity (2026-12-27, D6, D9). First entry 2026-11-12. Name chosen 2026-11-12. License: MIT (2026-11-17). Several details are open (see section 8).
 
 This document records what was decided, why, and which alternatives were
 rejected, so that settled questions are not reopened without new evidence.
@@ -542,6 +542,28 @@ the owner in normal use. Details: `docs/spikes/S2.md` (milestone 3).
   tile p95 after the steps up to 39 s before and at most 0.42 s after.
   Not measured: other machines, a second real store, a cold disk cache,
   and editing on the real store.
+- Nothing shown at first (2026-12-27, asked for by the owner: faster, and
+  not overwhelming). Every opening of an image starts with all annotation
+  layers hidden, and points, polylines and polygon tiles are fetched only
+  once their layer is shown; hiding a layer stops its requests. A hidden
+  layer has every group unticked: ticking one shows that group alone, the eye
+  or "All" the whole layer, and unticking the last one hides the layer.
+  Colours, sizes and opacities are kept when an image is opened again in the
+  same page; what is shown is not. Drawing into a hidden group shows it.
+  Label maps are not annotation layers and still open shown.
+  Measured on the laptop and slide above, now with 16 stores (24 layers, the
+  largest of 2.65M nuclei), overviews ready, headless Firefox, 3 runs each, before
+  and after:
+
+  | | before | after |
+  |---|---|---|
+  | opening fitted, until complete | 2.8 to 3.3 s | 0.7 to 0.8 s |
+  | opening at 1:1 in a dense area, until complete | 17.4 to 18.0 s | 0.7 to 0.8 s |
+  | annotations fetched, fitted / 1:1 | 103 / 364 MB | none |
+  | image tiles done, 1:1 | 0.71 to 0.79 s | 0.51 to 0.54 s |
+  | then showing the largest layer, 1:1 | | 1.7 to 1.9 s |
+
+  Not measured: a cold disk cache, other machines.
 - Working layer (2026-11-17, chosen by the owner, because a layer such
   as tissue can cover another, such as morphology, and block selecting
   it): one locked annotation layer per slide, set by a lock on its card
@@ -705,6 +727,16 @@ Rejected for now: drawing all tiles of a layer with one shared GPU program
 to cut the per-tile cost (a large change inside deck's tile layer for a
 moderate gain; revisit if the laptop or real stores show zoom stutter).
 Not measured: the laptop, Chromium.
+
+Image opacity (2026-12-27, asked for by the owner, for few or pale
+annotations): a slider in the toolbar, so it is at hand whichever panel is
+open; for the page, not per image. It is drawn as one rectangle in the canvas
+colour over the image and under label maps and annotations, with the
+transparency the image is to lose. That gives the same picture as transparent
+tiles, for colour and multichannel images alike, without tiles of two levels
+showing through each other while loading, and nothing is fetched. The
+rectangle's alpha is in its colour, because deck applies a gamma to a layer's
+`opacity`.
 
 ### D10. Security and privacy
 Slides may be sensitive. The server binds to 127.0.0.1 by default; a random

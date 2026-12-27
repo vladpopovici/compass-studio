@@ -57,6 +57,8 @@ export function App() {
   const [zoom, setZoom] = useState(0);
   const [styles, setStyles] = useState<Record<string, LabelStyle>>({});
   const [values, setValues] = useState<Record<string, number[]>>({});
+  /** opacity of the image itself; kept when switching images */
+  const [imageOpacity, setImageOpacity] = useState(1);
   const [left, setLeft] = useState(true);
   const [right, setRight] = useState(false);
   const [tab, setTab] = useState<string | null>(null);
@@ -112,6 +114,10 @@ export function App() {
     const keep = image && r.image === image.id;
     viewer.setImage(image, keep ? { x: r.x, y: r.y, zoom: r.zoom } : undefined);
   }, [viewer, image]);
+
+  useEffect(() => {
+    viewer?.setImageOpacity(imageOpacity);
+  }, [viewer, imageOpacity]);
 
   const ch = useChannels(image);
   useEffect(() => {
@@ -344,6 +350,7 @@ export function App() {
       <div className="flex h-full flex-col">
         <Toolbar images={images} image={image} view={live.view} onImage={pick}
                  onZoomBy={zoomBy} onFit={fit} onOneToOne={oneToOne}
+                 opacity={imageOpacity} onOpacity={setImageOpacity}
                  left={left} onLeft={toggleLeft} right={right} onRight={toggleRight} />
         <div className="flex min-h-0 flex-1">
           {left && (

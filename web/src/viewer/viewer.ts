@@ -5,6 +5,7 @@
 import { Deck, LinearInterpolator, OrthographicView, type OrthographicViewState } from "@deck.gl/core";
 import type { ImageInfo } from "../api";
 import type { Layer } from "@deck.gl/core";
+import { SolidPolygonLayer } from "@deck.gl/layers";
 import { ChannelSource, type ChannelSetting } from "./channels";
 import { LabelSource, type LabelStyle } from "./labels";
 import {
@@ -44,6 +45,16 @@ const DIM = 0.35;
 /** deck layer id of the editor (its picks are handles, not annotation objects) */
 const EDITOR_ID = "edit";
 
+/** Background of an element as RGB, whatever CSS colour space it is given in. */
+function canvasColor(el: HTMLElement): [number, number, number] {
+  const c = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+  c.canvas.width = c.canvas.height = 1;
+  c.fillStyle = getComputedStyle(el).backgroundColor;
+  c.fillRect(0, 0, 1, 1);
+  const [r, g, b] = c.getImageData(0, 0, 1, 1).data;
+  return [r, g, b];
+}
+
 export class Viewer {
   readonly stats = new TileStats();
   /** frames rendered so far (for measurements) */
@@ -57,6 +68,8 @@ export class Viewer {
   /** multichannel images: the channels and how they are shown */
   private channels: ChannelSource | null = null;
   private channelSettings: ChannelSetting[] = [];
+  /** 1: as it is; 0: only the canvas behind it */
+  private imageOpacity = 1;
   private labels = new Map<string, { source: LabelSource; style: LabelStyle }>();
   private annotations: { source: AnnSource; style: AnnStyle }[] = [];
   private selection: ObjectPick[] = [];
@@ -69,7 +82,7 @@ export class Viewer {
   /** counts changes of `focus` (dimmed layers are copies) */
   private epoch = 0;
 
-  constructor(parent: HTMLDivElement, private opts: ViewerOptions = {}) {
+  constructor(private parent: HTMLDivElement, private opts: ViewerOptions = {}) {
     this.deck = new Deck({
       // layers are flat and drawn in order; WebGL keeps the state of the layer before unless told
       parameters: { depthCompare: "always", depthWriteEnabled: false },
@@ -148,6 +161,27 @@ export class Viewer {
     this.render();
   }
 
+  /** Opacity of the image over the canvas colour; label maps and annotations keep theirs. */
+  setImageOpacity(opacity: number) {
+    if (opacity === this.imageOpacity) return;
+    this.imageOpacity = opacity;
+    this.render();
+  }
+
+  /** The canvas colour drawn over the image: the same picture as a transparent image, without
+   * showing twice where tiles of two levels overlap while loading, and one layer for any image. */
+  private veil(info: ImageInfo): Layer {
+    const { width: w, height: h } = info;
+    return new SolidPolygonLayer({
+      id: `image-veil-${info.id}`,
+      data: [[[0, 0], [w, 0], [w, h], [0, h]]],
+      getPolygon: (d: number[][]) => d as never,
+      // alpha here, not `opacity`, which deck applies with a gamma
+      getFillColor: [...canvasColor(this.parent), Math.round(255 * (1 - this.imageOpacity))],
+      pickable: false,
+    });
+  }
+
   /** Values of the shown channels under a level-0 point (multichannel images). */
   channelsAt(x: number, y: number): { channel: number; value: number }[] {
     if (!this.channels) return [];
@@ -222,6 +256,7 @@ export class Viewer {
   private render() {
     const layers: Layer[] = this.imageLayer ? [this.imageLayer] : [];
     if (this.channels) layers.push(...this.channels.layers(this.channelSettings));
+    if (this.info && this.imageOpacity < 1) layers.push(this.veil(this.info));
     for (const { source, style } of this.labels.values()) layers.push(source.layer(style));
     const mpp = this.info?.mpp || ASSUMED_MPP, zoom = this.vs.zoom as number;
     const band = (this.band = bandAt(mpp, zoom).id);

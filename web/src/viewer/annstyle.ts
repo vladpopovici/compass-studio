@@ -72,6 +72,21 @@ export const DEFAULT_ANN_STYLE: AnnStyle = {
   minShapeArea: MIN_SHAPE_AREA.def,
 };
 
+/** Every layer when an image is opened: nothing is drawn, or fetched, until it is selected. */
+export const INITIAL_ANN_STYLE: AnnStyle = { ...DEFAULT_ANN_STYLE, visible: false };
+
+/** Is a group drawn? None is while the layer is hidden. */
+export function groupShown(style: AnnStyle, index: number): boolean {
+  return style.visible && !style.hidden.includes(index);
+}
+
+/** The style with one group turned on or off. In a hidden layer no group is on, so turning one on
+ * shows that group alone; turning off the last one hides the layer. */
+export function withGroup(style: AnnStyle, groups: { index: number }[], index: number, on: boolean): AnnStyle {
+  const hidden = groups.map((g) => g.index).filter((i) => (i === index ? !on : !groupShown(style, i)));
+  return hidden.length === groups.length ? { ...style, visible: false, hidden: [] } : { ...style, visible: true, hidden };
+}
+
 /** used when the image has no calibration */
 export const ASSUMED_MPP = 0.5;
 

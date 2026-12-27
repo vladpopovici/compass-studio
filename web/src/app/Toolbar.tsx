@@ -1,4 +1,4 @@
-import { Maximize, PanelLeft, PanelRight, Ratio, ZoomIn, ZoomOut } from "lucide-react";
+import { Image, Maximize, PanelLeft, PanelRight, Ratio, ZoomIn, ZoomOut } from "lucide-react";
 import { memo } from "react";
 import type * as React from "react";
 import type { ImageInfo } from "@/api";
@@ -32,6 +32,7 @@ function ZoomReadout({ image, view: live }: { image: ImageInfo | null; view: Liv
 export const Toolbar = memo(function Toolbar(props: {
   images: ImageInfo[]; image: ImageInfo | null; view: Live<View | null>; onImage: (id: string) => void;
   onZoomBy: (d: number) => void; onFit: () => void; onOneToOne: () => void;
+  opacity: number; onOpacity: (v: number) => void;
   left: boolean; onLeft: () => void; right: boolean; onRight: () => void;
 }) {
   const { images, image, view } = props;
@@ -55,6 +56,15 @@ export const Toolbar = memo(function Toolbar(props: {
       <Tip label="Zoom in" keys="+"><Button size="icon" aria-label="Zoom in" onClick={() => props.onZoomBy(1)}><ZoomIn /></Button></Tip>
       <Tip label="Fit to window" keys="0"><Button size="icon" aria-label="Fit" onClick={props.onFit}><Maximize /></Button></Tip>
       <Tip label="Actual pixels (1:1)" keys="1"><Button size="icon" aria-label="1:1" onClick={props.onOneToOne}><Ratio /></Button></Tip>
+      <div className="mx-2 h-4 w-px bg-border" />
+      <Tip label="Image at full opacity"><Button size="icon" aria-label="Image at full opacity" disabled={!image || props.opacity === 1}
+        onClick={() => props.onOpacity(1)}><Image /></Button></Tip>
+      <label className="flex items-center gap-2 text-muted-foreground"
+             title="Opacity of the image: fade it to make annotations stand out. Annotations and label maps keep their own opacity.">
+        <input type="range" min={0} max={1} step={0.05} value={props.opacity} disabled={!image} className="w-28 accent-primary"
+               aria-label="Image opacity" onChange={(e) => props.onOpacity(+e.target.value)} />
+        <span className="w-10 text-right font-mono tabular-nums">{Math.round(props.opacity * 100)} %</span>
+      </label>
       <div className="flex-1" />
       <Tip label="Layers and label maps" keys="["><Button size="icon" aria-label="Sidebar" aria-pressed={props.left}
         onClick={props.onLeft} className={props.left ? "text-foreground" : undefined}><PanelLeft /></Button></Tip>
