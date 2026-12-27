@@ -266,3 +266,18 @@ def test_spike_endpoints_outside_v1(tmp_path):
     assert c.get("/api/spike/files/../pyproject.toml", headers=auth).status_code == 404
     assert c.post("/api/spike/results/s2-pan", json={"a": 1}, headers=auth).status_code == 200
     assert len(list((tmp_path / "r").glob("*-s2-pan.json"))) == 1
+
+
+def test_client_files_cache(tmp_path):
+    """The page is checked at every opening (else an updated client stays hidden behind the cached one); hashed assets are kept."""
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text("<!doctype html>")
+    (tmp_path / "assets" / "main-abc.js").write_text("1")
+    app = create_app({}, TOKEN, {HOST}, set(), web_dir=tmp_path)
+    with TestClient(app, base_url=f"http://{HOST}") as c:
+        page = c.get("/")
+        assert page.status_code == 200 and page.headers["cache-control"] == "no-cache"
+        again = c.get("/", headers={"If-None-Match": page.headers["etag"]})
+        assert again.status_code == 304 and again.headers["cache-control"] == "no-cache"
+        assert "immutable" in c.get("/assets/main-abc.js").headers["cache-control"]
+        assert "immutable" not in c.get("/assets/gone.js").headers.get("cache-control", "")

@@ -599,6 +599,9 @@ Without any slide at hand:
   `COMPASS_STUDIO_TOKEN` is set.
 - **"cannot listen on 127.0.0.1:8765 (Address already in use)"**: another
   server is on that port; stop it or use `--port`.
+- **The viewer looks like an earlier version after an update**: the browser
+  kept the old page. Reload once with Ctrl+Shift+R; servers of this version
+  and later tell the browser to check for a new page at every opening.
 - **A command is not found** (`compass-studio…`): with the wheel, check
   that `~/.local/bin` is on the `PATH` (`uv tool update-shell`); in a
   checkout, run `uv sync` in `server/` and prefix commands with `uv run`.

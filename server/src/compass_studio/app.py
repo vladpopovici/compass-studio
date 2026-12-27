@@ -667,9 +667,21 @@ def create_app(images: dict[str, Pyramid], token: str, allowed_hosts: set[str],
         app.mount("/api/spike/files", StaticFiles(directory=spike_files), name="spike-files")
 
     if web_dir is not None:  # built client, same origin as the API
-        app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")
+        app.mount("/", ClientFiles(directory=web_dir, html=True), name="web")
 
     return app
+
+
+class ClientFiles(StaticFiles):
+    """The built client. Without Cache-Control a browser may keep showing the page of an earlier
+    version (for days: a tenth of the file's age), whichever server now runs on that port. So the
+    page is checked at every opening; files under assets/ have a content hash in their name."""
+
+    async def get_response(self, path, scope):
+        r = await super().get_response(path, scope)
+        hashed = path.startswith("assets/") and r.status_code in (200, 304)
+        r.headers["Cache-Control"] = "private, max-age=31536000, immutable" if hashed else "no-cache"
+        return r
 
 
 def _watch(datasets: list[Dataset], loop, subscribers: set, stop: threading.Event, period: float = 0.05):
